@@ -1054,11 +1054,6 @@ class DashboardWindow(QMainWindow):
         if self._latest_release_url:
             QDesktopServices.openUrl(QUrl(self._latest_release_url))
 
-    def done(self, result: int) -> None:
-        self._closing = True
-        wait_for_tracked_workers(self._workers)
-        super().done(result)
-
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
         wait_for_tracked_workers(self._workers)
