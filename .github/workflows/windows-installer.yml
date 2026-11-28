@@ -1,0 +1,424 @@
+name: Windows Installer
+
+# Standalone Windows GUI installer workflow. Produces the per-user Inno Setup 6
+# installer, runs an end-to-end silent install/uninstall smoke test, generates
+# Windows-specific CycloneDX SBOM, SHA256SUMS, and winget manifests, and on
+# version tags emits attestations and attaches ONLY the 3 Windows installer
+# assets to the GitHub Release without touching release.yml artifacts.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "fl_studio_mcp/client_registry.py"
+      - "fl_studio_mcp/gui/**"
+      - "installer/**"
+      - "scripts/build_windows_runtime.py"
+      - "docs/assets/postfader-icon.svg"
+      - ".github/workflows/windows-installer.yml"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-and-smoke:
+    name: Build, package, and smoke-test Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      FL_BRIDGE_ENABLE_MIDI: "0"
+      FL_BRIDGE_ENABLE_WRITES: "0"
+      FL_BRIDGE_SANDBOXED: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Set up Python
+        id: setup-python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Refuse a tag that disagrees with pyproject.toml version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import os, pathlib, sys, tomllib
+
+          declared = tomllib.loads(
+              pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{declared}"
+          if tag != expected:
+              print(f"::error::tag {tag} does not match {expected}")
+              sys.exit(1)
+          print(f"tag matches pyproject.toml version: {tag}")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Tag version check failed" }
+
+      - name: Check public tree
+        run: python scripts/check_public_tree.py
+
+      - name: Install build, test, and static quality tools (without PySide6)
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install --editable ".[dev,test]"
+
+      - name: Run Ruff lint and import checks
+        run: python -m ruff check fl_studio_mcp scripts
+
+      - name: Run Pyright baseline
+        run: >-
+          python -m pyright --project pyrightconfig.json
+          --pythonpath "${{ steps.setup-python.outputs.python-path }}"
+
+      - name: Run hermetic safe suite without PySide6
+        run: python scripts/run_safe_tests.py
+
+      - name: Install GUI extra and run headless PySide6 smoke tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m pip install --editable ".[test,gui]"
+          python tests/test_client_registry.py
+          python tests/test_gui_controller.py
+          python tests/test_gui_smoke.py
+
+      - name: Build wheel
+        run: python -m build --wheel
+
+      - name: Stage embedded Windows Python runtime and icon
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: >-
+          python scripts/build_windows_runtime.py
+          --output-dir build/windows-staging
+          --repo "${{ github.repository }}"
+          --wheel-dir dist
+
+      - name: Compile Inno Setup 6 Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (& python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Failed to read version from pyproject.toml" }
+
+          function Find-Iscc {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+            $pf = [Environment]::GetEnvironmentVariable('ProgramFiles')
+            $candidates = @()
+            if ($pf86) { $candidates += (Join-Path $pf86 'Inno Setup 6\ISCC.exe') }
+            if ($pf) { $candidates += (Join-Path $pf 'Inno Setup 6\ISCC.exe') }
+            if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe') }
+            foreach ($candidate in $candidates) {
+              if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+                return $candidate
+              }
+            }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host 'ISCC.exe not preinstalled; installing Inno Setup via Chocolatey...'
+            & choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with exit code $LASTEXITCODE" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw 'Inno Setup 6 compiler (ISCC.exe) could not be located'
+          }
+
+          if (Test-Path -LiteralPath 'windows-installer-dist') {
+            Remove-Item -LiteralPath 'windows-installer-dist' -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path 'windows-installer-dist' -Force | Out-Null
+
+          $stagingDir = (Resolve-Path 'build\windows-staging').Path
+          $outputDir = (Resolve-Path 'windows-installer-dist').Path
+          & $iscc `
+            "/DMyAppVersion=$version" `
+            "/DMyStagingDir=$stagingDir" `
+            "/DMyRepoSlug=$env:GITHUB_REPOSITORY" `
+            "/DMyOutputDir=$outputDir" `
+            'installer\windows\postfader.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+          $exePath = Join-Path $outputDir "PostFader-Setup-v$version-win-x64.exe"
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Expected compiled installer not found: $exePath"
+          }
+
+      - name: Smoke-test silent install, installed runtime, and silent uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (& python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Failed to read version from pyproject.toml" }
+
+          $exePath = (Resolve-Path "windows-installer-dist\PostFader-Setup-v$version-win-x64.exe").Path
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'postfader-smoke-install'
+          if (Test-Path -LiteralPath $smokeDir) {
+            Remove-Item -LiteralPath $smokeDir -Recurse -Force
+          }
+
+          $installArgs = @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            "/DIR=`"$smokeDir`""
+          )
+          $installProc = Start-Process -FilePath $exePath -ArgumentList $installArgs -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "Silent install failed with exit code $($installProc.ExitCode)"
+          }
+
+          $installedPython = Join-Path $smokeDir 'runtime\python.exe'
+          $installedDoctor = Join-Path $smokeDir 'runtime\Scripts\postfader-doctor.exe'
+          $installedManifest = Join-Path $smokeDir 'install-manifest.json'
+          $installedIcon = Join-Path $smokeDir 'assets\postfader.ico'
+          $installedNotices = Join-Path $smokeDir 'licenses\THIRD-PARTY-NOTICES.txt'
+          $uninstaller = Join-Path $smokeDir 'unins000.exe'
+          foreach ($required in @($installedPython, $installedDoctor, $installedManifest, $installedIcon, $installedNotices, $uninstaller)) {
+            if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+              throw "Expected installed file missing: $required"
+            }
+          }
+
+          $manifest = Get-Content -LiteralPath $installedManifest -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $version) {
+            throw "Installed manifest version '$($manifest.version)' != '$version'"
+          }
+          if ($manifest.release_repository -ne $env:GITHUB_REPOSITORY) {
+            throw "Installed manifest release_repository '$($manifest.release_repository)' != '$env:GITHUB_REPOSITORY'"
+          }
+
+          $env:PYTHONNOUSERSITE = '1'
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $installedVersionLines = & $installedPython -I -B -c "import fl_studio_mcp; print(fl_studio_mcp.__version__)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed Python version check failed with exit code $LASTEXITCODE"
+          }
+          $installedVersion = ($installedVersionLines | Out-String).Trim()
+          if ($installedVersion -ne $version) {
+            throw "Installed Python version check failed: got '$installedVersion', expected '$version'"
+          }
+
+          & $installedDoctor --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed postfader-doctor --help failed with exit code $LASTEXITCODE"
+          }
+
+          & $installedPython -I -B -m fl_studio_mcp.gui --smoke-exit
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed GUI --smoke-exit failed with exit code $LASTEXITCODE"
+          }
+
+          $uninstallProc = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          if ($uninstallProc.ExitCode -ne 0) {
+            throw "Silent uninstall failed with exit code $($uninstallProc.ExitCode)"
+          }
+
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Test-Path -LiteralPath $smokeDir) -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path -LiteralPath $smokeDir) {
+            $remaining = Get-ChildItem -LiteralPath $smokeDir -Recurse -Force | Select-Object -ExpandProperty FullName
+            throw "Smoke install directory was not completely removed: $($remaining -join '; ')"
+          }
+
+      - name: Generate Windows installer SBOM, SHA256SUMS, and winget manifests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PYTHONNOUSERSITE = '1'
+          $env:PYTHONUTF8 = '1'
+          $env:PIP_DISABLE_PIP_VERSION_CHECK = '1'
+          $inspectFile = Join-Path $env:RUNNER_TEMP 'windows-pip-inspect.json'
+          $inspectLines = & build\windows-staging\runtime\python.exe -I -B -m pip inspect --local
+          if ($LASTEXITCODE -ne 0) {
+            throw "pip inspect --local failed with exit code $LASTEXITCODE"
+          }
+          [System.IO.File]::WriteAllText($inspectFile, ($inspectLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          @'
+          import hashlib
+          import os
+          from pathlib import Path
+          import tomllib
+
+          from scripts.build_windows_runtime import (
+              PYTHON_STANDALONE_SPEC,
+              build_windows_installer_sbom,
+              render_winget_manifests,
+          )
+
+          version = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dist_dir = Path("windows-installer-dist")
+          exe_path = dist_dir / f"PostFader-Setup-v{version}-win-x64.exe"
+          sbom_path = dist_dir / f"PostFader-v{version}-Windows-Installer-SBOM.cdx.json"
+          sums_path = dist_dir / f"PostFader-v{version}-Windows-Installer-SHA256SUMS.txt"
+
+          build_windows_installer_sbom(
+              inspection_path=Path(os.environ["RUNNER_TEMP"]) / "windows-pip-inspect.json",
+              output_path=sbom_path,
+              installer_artifacts=[exe_path],
+              python_standalone_spec=PYTHON_STANDALONE_SPEC,
+          )
+
+          lines = []
+          for artifact in sorted((exe_path, sbom_path), key=lambda p: p.name):
+              digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {artifact.name}")
+          sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(sums_path.read_text(encoding="utf-8"), end="")
+
+          exe_sha256 = hashlib.sha256(exe_path.read_bytes()).hexdigest()
+          installer_url = (
+              f"https://github.com/{repo}/releases/download/v{version}/{exe_path.name}"
+          )
+          render_winget_manifests(
+              version=version,
+              release_repository=repo,
+              installer_url=installer_url,
+              installer_sha256=exe_sha256,
+              output_dir=Path("winget-manifests"),
+          )
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to generate Windows installer SBOM, SHA256SUMS, or winget manifests"
+          }
+
+      - name: Upload Windows installer release assets
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: windows-installer-assets
+          path: windows-installer-dist/*
+          if-no-files-found: error
+
+      - name: Upload winget manifests
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: windows-winget-manifests
+          path: winget-manifests/*
+          if-no-files-found: error
+
+  publish-windows-installer:
+    name: Attest and attach Windows installer to GitHub Release
+    needs: [build-and-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out release notes and version declaration
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Refuse a tag that disagrees with pyproject.toml version
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys, tomllib
+
+          declared = tomllib.loads(
+              pathlib.Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{declared}"
+          if tag != expected:
+              print(f"::error::tag {tag} does not match {expected}")
+              sys.exit(1)
+          print(f"tag matches pyproject.toml version: {tag}")
+          PY
+
+      - name: Download Windows installer release assets
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: windows-installer-assets
+          path: release-assets/
+
+      - name: Verify exact Windows installer assets and SHA-256 checksums
+        id: assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          exe="release-assets/PostFader-Setup-v${version}-win-x64.exe"
+          sbom="release-assets/PostFader-v${version}-Windows-Installer-SBOM.cdx.json"
+          sums="release-assets/PostFader-v${version}-Windows-Installer-SHA256SUMS.txt"
+          test -f "$exe"
+          test -f "$sbom"
+          test -f "$sums"
+          count="$(find release-assets -maxdepth 1 -type f | wc -l)"
+          if [ "$count" -ne 3 ]; then
+            echo "::error::expected exactly 3 Windows installer assets, found $count"
+            exit 1
+          fi
+          (cd release-assets && sha256sum -c "$(basename "$sums")")
+          echo "exe=$exe" >> "$GITHUB_OUTPUT"
+          echo "sbom=$sbom" >> "$GITHUB_OUTPUT"
+          echo "sums=$sums" >> "$GITHUB_OUTPUT"
+
+      - name: Generate signed build-provenance attestations
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.cdx.json
+
+      - name: Generate signed SBOM attestation for Windows installer
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release-assets/*.exe
+          sbom-path: ${{ steps.assets.outputs.sbom }}
+
+      - name: Attach Windows installer assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "${{ steps.assets.outputs.exe }}"
+            "${{ steps.assets.outputs.sbom }}"
+            "${{ steps.assets.outputs.sums }}"
+          )
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            notes_args=(--generate-notes)
+            if [ -f "docs/releases/$GITHUB_REF_NAME.md" ]; then
+              notes_args=(--notes-file "docs/releases/$GITHUB_REF_NAME.md")
+            fi
+            if ! gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --verify-tag \
+              "${notes_args[@]}" \
+              --title "PostFader $GITHUB_REF_NAME"; then
+              if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+                gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+              else
+                exit 1
+              fi
+            fi
+          fi

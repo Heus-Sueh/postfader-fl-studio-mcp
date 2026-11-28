@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -366,6 +367,218 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
         checker = load_public_tree_checker()
         failures = checker.check_file(Path("docs/assets/postfader-icon.svg"))
         self.assertEqual(failures, [])
+
+    @staticmethod
+    def _parse_iss_sections(text: str) -> dict[str, list[str]]:
+        sections: dict[str, list[str]] = {"": []}
+        current = ""
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(";"):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]") and "=" not in stripped:
+                current = stripped[1:-1].strip()
+                sections.setdefault(current, [])
+            else:
+                sections[current].append(stripped)
+        return sections
+
+    @staticmethod
+    def _parse_kv_lines(lines: list[str]) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for line in lines:
+            if "=" in line:
+                key, value = line.split("=", 1)
+                result[key.strip()] = value.strip()
+        return result
+
+    def test_inno_setup_script_enforces_per_user_languages_and_safe_launch(self) -> None:
+        iss_rel = Path("installer/windows/postfader.iss")
+        iss_path = ROOT / iss_rel
+        self.assertTrue(iss_path.is_file(), msg=f"missing Inno Setup script: {iss_path}")
+
+        raw_bytes = iss_path.read_bytes()
+        self.assertNotIn(b"\0", raw_bytes)
+        self.assertFalse(
+            raw_bytes.startswith(b"\xef\xbb\xbf"),
+            msg="postfader.iss should be UTF-8 without BOM",
+        )
+        text = raw_bytes.decode("utf-8")
+
+        checker = load_public_tree_checker()
+        self.assertEqual(checker.check_file(iss_rel), [])
+
+        sections = self._parse_iss_sections(text)
+        for required_section in (
+            "Setup",
+            "Languages",
+            "CustomMessages",
+            "Files",
+            "Icons",
+            "Run",
+            "UninstallDelete",
+            "Code",
+        ):
+            self.assertIn(required_section, sections)
+
+        for define_name in ("MyAppVersion", "MyStagingDir", "MyRepoSlug", "MyOutputDir"):
+            self.assertIn(f"#ifndef {define_name}", text)
+
+        setup = self._parse_kv_lines(sections["Setup"])
+        self.assertTrue(setup.get("AppId", "").startswith("{{"))
+        self.assertIn("8E7B4F2C-5D91-4B6A-A31C-9F02E61D4C8A", setup.get("AppId", ""))
+        self.assertEqual(setup.get("PrivilegesRequired"), "lowest")
+        self.assertEqual(setup.get("DefaultDirName"), r"{localappdata}\PostFader")
+        self.assertEqual(setup.get("ArchitecturesAllowed"), "x64compatible")
+        self.assertEqual(setup.get("ArchitecturesInstallIn64BitMode"), "x64compatible")
+        self.assertEqual(setup.get("CloseApplications"), "yes")
+        self.assertEqual(setup.get("RestartApplications"), "no")
+        self.assertEqual(setup.get("DisableProgramGroupPage"), "yes")
+        self.assertEqual(setup.get("SolidCompression"), "yes")
+        self.assertEqual(setup.get("Compression"), "lzma2/max")
+        self.assertEqual(setup.get("WizardStyle"), "modern")
+        self.assertEqual(
+            setup.get("OutputBaseFilename"),
+            "PostFader-Setup-v{#MyAppVersion}-win-x64",
+        )
+
+        languages_text = "\n".join(sections["Languages"])
+        self.assertIn(r"compiler:Languages\BrazilianPortuguese.isl", languages_text)
+        self.assertIn("compiler:Default.isl", languages_text)
+
+        custom_messages = self._parse_kv_lines(sections["CustomMessages"])
+        for msg_key in (
+            "LaunchSetup",
+            "FlRunningWarning",
+            "CleanupClientsPrompt",
+            "CleanupBridgePrompt",
+        ):
+            self.assertIn(f"ptbr.{msg_key}", custom_messages)
+            self.assertIn(f"en.{msg_key}", custom_messages)
+
+        icons_text = "\n".join(sections["Icons"])
+        self.assertIn(r"{app}\runtime\pythonw.exe", icons_text)
+        self.assertIn("-m fl_studio_mcp.gui", icons_text)
+        self.assertIn(r"{app}\assets\postfader.ico", icons_text)
+
+        run_text = "\n".join(sections["Run"])
+        self.assertIn(r"{app}\runtime\pythonw.exe", run_text)
+        self.assertIn("-m fl_studio_mcp.gui --first-run", run_text)
+        self.assertIn("nowait postinstall skipifsilent", run_text)
+
+        uninstall_delete_text = "\n".join(sections["UninstallDelete"])
+        self.assertIn(r"{app}\runtime", uninstall_delete_text)
+
+        code_text = "\n".join(sections["Code"])
+        self.assertIn("InitializeSetup", code_text)
+        self.assertIn("FL64.exe", code_text)
+        self.assertIn("FL.exe", code_text)
+        self.assertIn("WizardSilent", code_text)
+        self.assertIn("CurUninstallStepChanged", code_text)
+        self.assertIn("usUninstall", code_text)
+        self.assertIn("not UninstallSilent", code_text)
+        self.assertIn(r"runtime\python.exe", code_text)
+        self.assertIn("-I -B -m fl_studio_mcp.gui.cleanup", code_text)
+        self.assertIn("--unregister-clients", code_text)
+        self.assertIn("--remove-bridge", code_text)
+
+    def test_windows_installer_workflow_is_isolated_from_release_yml(self) -> None:
+        wf_rel = Path(".github/workflows/windows-installer.yml")
+        wf_path = ROOT / wf_rel
+        self.assertTrue(wf_path.is_file(), msg=f"missing workflow: {wf_path}")
+
+        text = wf_path.read_text(encoding="utf-8")
+        checker = load_public_tree_checker()
+        self.assertEqual(checker.check_file(wf_rel), [])
+
+        # Every `uses:` action must be pinned to a 40-char commit SHA.
+        uses_lines = [
+            line.strip()
+            for line in text.splitlines()
+            if re.match(r"^\s*(?:-\s*)?uses:\s+", line)
+        ]
+        self.assertTrue(uses_lines)
+        pinned_re = re.compile(r"uses:\s+[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}\b")
+        for line in uses_lines:
+            self.assertRegex(line, pinned_re, msg=f"action not pinned by 40-char SHA: {line}")
+
+        # No code-signing tools or actions in v1.
+        lowered = text.lower()
+        for forbidden in ("signtool", "signpath", "trusted-signing", "azure/login", ".pfx"):
+            self.assertNotIn(forbidden, lowered, msg=f"unexpected signing reference: {forbidden}")
+
+        # Required trigger paths and events.
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("pull_request:", text)
+        for required_path in (
+            "fl_studio_mcp/client_registry.py",
+            "fl_studio_mcp/gui/**",
+            "installer/**",
+            "scripts/build_windows_runtime.py",
+            "docs/assets/postfader-icon.svg",
+            ".github/workflows/windows-installer.yml",
+        ):
+            self.assertIn(required_path, text)
+        self.assertIn('"v*"', text)
+
+        # Split into build-and-smoke and publish-windows-installer jobs.
+        self.assertIn("build-and-smoke:", text)
+        self.assertIn("publish-windows-installer:", text)
+        build_section, publish_section = text.split("publish-windows-installer:", 1)
+
+        self.assertIn("runs-on: windows-latest", build_section)
+        for required_check in (
+            "scripts/check_public_tree.py",
+            "ruff check fl_studio_mcp scripts",
+            "pyright --project pyrightconfig.json",
+            "scripts/run_safe_tests.py",
+            ".[test,gui]",
+            "QT_QPA_PLATFORM",
+            "tests/test_gui_smoke.py",
+            "scripts/build_windows_runtime.py",
+            "postfader.iss",
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "postfader-doctor",
+            "--smoke-exit",
+            "unins000.exe",
+            "build_windows_installer_sbom",
+            "render_winget_manifests",
+            "Windows-Installer-SBOM.cdx.json",
+            "Windows-Installer-SHA256SUMS.txt",
+        ):
+            self.assertIn(required_check, build_section)
+
+        # SBOM must be generated after iscc compiles the .exe so the .exe hash is bound.
+        iscc_pos = build_section.find("postfader.iss")
+        sbom_pos = build_section.find("build_windows_installer_sbom")
+        self.assertGreater(sbom_pos, iscc_pos)
+
+        # Publish job must run on ubuntu-latest, enforce tag version guard, attest, and upload only 3 assets.
+        self.assertIn("runs-on: ubuntu-latest", publish_section)
+        self.assertIn("needs: [build-and-smoke]", publish_section)
+        self.assertIn("startsWith(github.ref, 'refs/tags/v')", publish_section)
+        self.assertIn("contents: write", publish_section)
+        self.assertIn("id-token: write", publish_section)
+        self.assertIn("attestations: write", publish_section)
+        self.assertIn("GITHUB_REF_NAME", publish_section)
+        self.assertIn("actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6", publish_section)
+        self.assertIn("gh release upload", publish_section)
+        self.assertIn("--clobber", publish_section)
+        self.assertIn("gh release create", publish_section)
+
+        # Never clobber release.yml's generic SBOM or SHA256SUMS filenames.
+        sbom_or_sum_names = re.findall(
+            r"PostFader-[^\"'\s/]*-(?:SBOM\.cdx\.json|SHA256SUMS\.txt)",
+            text,
+        )
+        self.assertTrue(sbom_or_sum_names)
+        for filename in sbom_or_sum_names:
+            self.assertIn("Windows-Installer-", filename)
+        release_text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("Windows-Installer-", release_text)
+        self.assertNotIn("postfader.iss", release_text)
 
 
 if __name__ == "__main__":
