@@ -3,6 +3,8 @@
     "fl_studio_mcp/setup_wizard.py",
     "fl_studio_mcp/client_config.py",
     "fl_studio_mcp/client_registry.py",
+    "fl_studio_mcp/gui/i18n.py",
+    "fl_studio_mcp/gui/controller.py",
     "fl_studio_mcp/bridge_install.py",
     "fl_studio_mcp/contracts.py",
     "fl_studio_mcp/file_fingerprints.py",

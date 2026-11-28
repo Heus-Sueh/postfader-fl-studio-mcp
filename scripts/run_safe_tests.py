@@ -44,6 +44,7 @@ SAFE_TESTS = (
     "tests/test_setup_wizard.py",
     "tests/test_codex_installer.py",
     "tests/test_client_registry.py",
+    "tests/test_gui_controller.py",
     "tests/test_diagnostics.py",
     "tests/test_live_acceptance.py",
     "tests/test_bridge.py",

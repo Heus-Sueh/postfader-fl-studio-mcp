@@ -1,0 +1,364 @@
+"""Hermetic unit tests for the Qt-free GUI core (i18n, controller, updates)."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+class GuiCoreTests(unittest.TestCase):
+    def test_gui_core_imports_without_pyside6(self) -> None:
+        blocked = {
+            name: value
+            for name, value in sys.modules.items()
+            if name == "PySide6" or name.startswith("PySide6.")
+        }
+        with mock.patch.dict(sys.modules, {"PySide6": None, "PySide6.QtWidgets": None}):
+            gui_pkg = importlib.import_module("fl_studio_mcp.gui")
+            i18n_mod = importlib.import_module("fl_studio_mcp.gui.i18n")
+            controller_mod = importlib.import_module("fl_studio_mcp.gui.controller")
+            importlib.reload(gui_pkg)
+            importlib.reload(i18n_mod)
+            importlib.reload(controller_mod)
+            self.assertTrue(hasattr(i18n_mod, "tr"))
+            self.assertTrue(hasattr(controller_mod, "GuiController"))
+        for key, value in blocked.items():
+            sys.modules[key] = value
+
+    def test_i18n_locale_detection_persistence_and_completeness(self) -> None:
+        from fl_studio_mcp.gui import i18n
+
+        self.assertEqual(i18n.detect_default_language("pt_BR"), "pt-BR")
+        self.assertEqual(i18n.detect_default_language("pt-PT"), "pt-BR")
+        self.assertEqual(i18n.detect_default_language("PT_BR.UTF-8"), "pt-BR")
+        self.assertEqual(i18n.detect_default_language("en_US"), "en")
+        self.assertEqual(i18n.detect_default_language("fr_FR"), "en")
+        with mock.patch.object(i18n.locale, "getlocale", return_value=("en_US", "UTF-8")):
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(i18n.detect_default_language(None), "en")
+
+        self.assertEqual(
+            set(i18n.TRANSLATIONS["pt-BR"]),
+            set(i18n.TRANSLATIONS["en"]),
+        )
+        self.assertEqual(
+            set(i18n.DIAGNOSTIC_MESSAGES["pt-BR"]),
+            set(i18n.DIAGNOSTIC_MESSAGES["en"]),
+        )
+        placeholder_re = re.compile(r"\{[A-Za-z0-9_]+\}")
+        for key in i18n.TRANSLATIONS["en"]:
+            self.assertEqual(
+                set(placeholder_re.findall(i18n.TRANSLATIONS["en"][key])),
+                set(placeholder_re.findall(i18n.TRANSLATIONS["pt-BR"][key])),
+                msg=f"Placeholder mismatch for key {key!r}",
+            )
+
+        self.assertNotEqual(
+            i18n.translate_diagnostic_code("missing_bridge", "fallback", "pt-BR"),
+            "fallback",
+        )
+        self.assertNotEqual(
+            i18n.translate_diagnostic_code("stale_bridge", "fallback", "en"),
+            "fallback",
+        )
+        self.assertEqual(
+            i18n.translate_diagnostic_code("unknown_code_xyz", "fallback text", "pt-BR"),
+            "fallback text",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="postfader-i18n-") as raw:
+            settings_path = Path(raw) / "gui-settings.json"
+            self.assertEqual(
+                i18n.load_language_preference(settings_path, fallback_locale="pt_BR"),
+                "pt-BR",
+            )
+            settings_path.write_text('{"other_setting": true}\n', encoding="utf-8")
+            i18n.save_language_preference(settings_path, "en")
+            self.assertEqual(
+                i18n.load_language_preference(settings_path, fallback_locale="pt_BR"),
+                "en",
+            )
+            saved = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["other_setting"])
+            i18n.save_language_preference(settings_path, "pt-BR")
+            self.assertEqual(
+                i18n.load_language_preference(settings_path, fallback_locale="en_US"),
+                "pt-BR",
+            )
+            self.assertEqual(
+                i18n.tr("wizard.step_indicator", "pt-BR", current=2, total=5),
+                "Etapa 2 de 5",
+            )
+
+    def test_update_check_up_to_date_update_available_and_untrusted_url_rejected(self) -> None:
+        from fl_studio_mcp.gui.controller import check_github_release
+
+        repo = "Heus-Sueh/postfader-fl-studio-mcp"
+        newer_payload = json.dumps(
+            {
+                "tag_name": "v12.1.0",
+                "name": "PostFader v12.1.0",
+                "html_url": f"https://github.com/{repo}/releases/tag/v12.1.0",
+            }
+        ).encode("utf-8")
+        res_new = check_github_release(
+            "12.0.3",
+            repo,
+            fetcher=lambda _url: newer_payload,
+        )
+        self.assertEqual(res_new.status, "update_available")
+        self.assertEqual(res_new.latest_version, "v12.1.0")
+        self.assertEqual(
+            res_new.release_url,
+            f"https://github.com/{repo}/releases/tag/v12.1.0",
+        )
+
+        same_payload = json.dumps(
+            {
+                "tag_name": "v12.0.3",
+                "html_url": f"https://github.com/{repo}/releases/tag/v12.0.3",
+            }
+        ).encode("utf-8")
+        res_same = check_github_release("12.0.3", repo, fetcher=lambda _url: same_payload)
+        self.assertEqual(res_same.status, "up_to_date")
+
+        older_payload = json.dumps(
+            {
+                "tag_name": "v12.0.2",
+                "html_url": f"https://github.com/{repo}/releases/tag/v12.0.2",
+            }
+        ).encode("utf-8")
+        res_older = check_github_release("12.0.3", repo, fetcher=lambda _url: older_payload)
+        self.assertEqual(res_older.status, "up_to_date")
+
+        def _offline(_url: str) -> bytes:
+            raise OSError("network unreachable")
+
+        res_offline = check_github_release("12.0.3", repo, fetcher=_offline)
+        self.assertEqual(res_offline.status, "error")
+        self.assertIsNone(res_offline.release_url)
+
+        res_bad_json = check_github_release("12.0.3", repo, fetcher=lambda _url: b"{bad")
+        self.assertEqual(res_bad_json.status, "error")
+        self.assertIsNone(res_bad_json.release_url)
+
+        for bad_url in (
+            "javascript:alert(1)",
+            "http://evil.example/releases/tag/v12.1.0",
+            "https://github.com/other/repo/releases/tag/v12.1.0",
+            f"https://github.com/{repo}/releases/../../other/repo",
+        ):
+            evil_payload = json.dumps(
+                {"tag_name": "v12.1.0", "html_url": bad_url}
+            ).encode("utf-8")
+            res_evil = check_github_release("12.0.3", repo, fetcher=lambda _url: evil_payload)
+            self.assertEqual(res_evil.status, "error")
+            self.assertIsNone(res_evil.release_url)
+
+        res_bad_repo = check_github_release("12.0.3", "../evil", fetcher=lambda _url: newer_payload)
+        self.assertEqual(res_bad_repo.status, "error")
+        self.assertIsNone(res_bad_repo.release_url)
+
+        captured_requests: list[tuple[object, float]] = []
+
+        class _FakeResponse:
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return newer_payload
+
+        def _fake_urlopen(req: object, timeout: float = 0.0) -> _FakeResponse:
+            captured_requests.append((req, timeout))
+            return _FakeResponse()
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            res_default = check_github_release("12.0.3", repo)
+        self.assertEqual(res_default.status, "update_available")
+        self.assertEqual(len(captured_requests), 1)
+        req_obj, req_timeout = captured_requests[0]
+        self.assertEqual(req_timeout, 8.0)
+        self.assertEqual(
+            getattr(req_obj, "full_url"),
+            f"https://api.github.com/repos/{repo}/releases/latest",
+        )
+        self.assertEqual(
+            req_obj.get_header("User-agent"),  # type: ignore[union-attr]
+            "PostFader/12.0.3",
+        )
+
+    def test_controller_deploy_bridge_blocks_when_fl_studio_running(self) -> None:
+        from fl_studio_mcp import bridge_install, setup_wizard
+        from fl_studio_mcp.gui.controller import GuiController
+
+        with tempfile.TemporaryDirectory(prefix="postfader-gui-flrun-") as raw:
+            root = Path(raw)
+            user_data = root / "FL Data"
+            (user_data / "Settings" / "Hardware").mkdir(parents=True)
+            controller = GuiController(
+                install_root=root,
+                interpreter=Path(sys.executable),
+                running_fl_probe=lambda: (4321,),
+                platform_name="win32",
+            )
+            with self.assertRaises(setup_wizard.SetupError):
+                controller.deploy_bridge(user_data)
+            self.assertFalse(bridge_install.target_path(os.fspath(user_data)).exists())
+
+    def test_controller_dashboard_snapshot_and_sanitized_report(self) -> None:
+        from fl_studio_mcp.gui.controller import (
+            GuiController,
+            load_install_manifest,
+            sanitize_diagnostic_report,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="postfader-gui-dash-") as raw:
+            root = Path(raw)
+            fake_home = root / "profile"
+            appdata = fake_home / "AppData" / "Roaming"
+            localappdata = fake_home / "AppData" / "Local"
+            (appdata / "Claude").mkdir(parents=True)
+            user_data = fake_home / "Documents" / "Image-Line" / "FL Studio"
+            (user_data / "Settings" / "Hardware").mkdir(parents=True)
+
+            install_root = root / "app"
+            install_root.mkdir(parents=True)
+            (install_root / "install-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "12.0.3",
+                        "python_version": "3.12.9",
+                        "release_repository": "Heus-Sueh/postfader-fl-studio-mcp",
+                        "layout_version": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = load_install_manifest(install_root)
+            self.assertEqual(manifest.version, "12.0.3")
+            self.assertEqual(manifest.release_repository, "Heus-Sueh/postfader-fl-studio-mcp")
+
+            controller = GuiController(
+                install_root=install_root,
+                interpreter=Path(sys.executable),
+                midi_probe=lambda: {"in": ["PostFader Loop"], "out": ["PostFader Loop"]},
+                running_fl_probe=lambda: (),
+                platform_name="win32",
+                appdata=appdata,
+                localappdata=localappdata,
+                home=fake_home,
+                which=lambda _name: None,
+            )
+
+            before = controller.inspect_dashboard(
+                user_data_dir=user_data,
+                midi_port="PostFader Loop",
+            )
+            self.assertEqual(before.version, "12.0.3")
+            self.assertTrue(before.user_data_exists)
+            self.assertEqual(before.bridge_status, "missing")
+            self.assertFalse(before.fl_studio_running)
+            self.assertEqual(before.midi_choices, ("PostFader Loop",))
+            self.assertFalse(before.is_configured)
+
+            deploy_res = controller.deploy_bridge(user_data)
+            self.assertTrue(deploy_res["changed"])
+            apply_res = controller.apply_clients(
+                ["claude_desktop_standard"],
+                user_data_dir=user_data,
+                midi_port="PostFader Loop",
+            )
+            self.assertEqual(len(apply_res), 1)
+            self.assertEqual(apply_res[0].status, "created")
+
+            config_json = json.loads(
+                (appdata / "Claude" / "claude_desktop_config.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn(
+                "FL_BRIDGE_ENABLE_WRITES",
+                config_json["mcpServers"]["fl-studio"]["env"],
+            )
+
+            after = controller.inspect_dashboard(user_data_dir=user_data)
+            self.assertEqual(after.bridge_status, "current")
+            self.assertTrue(after.is_configured)
+
+            fallback_manifest = load_install_manifest(root / "nonexistent-root")
+            self.assertEqual(fallback_manifest.release_repository, "synopsys0/postfader-fl-studio-mcp")
+
+            doctor_calls: list[dict[str, object]] = []
+
+            def _fake_doctor(**kwargs: object) -> dict[str, object]:
+                doctor_calls.append(dict(kwargs))
+                return {"overall": "pass", "live": {"status": "connected", "bridge_mode": "read_only"}}
+
+            doctor_controller = GuiController(
+                install_root=install_root,
+                interpreter=Path(sys.executable),
+                midi_probe=lambda: {"in": ["PostFader Loop"], "out": ["PostFader Loop"]},
+                doctor_collector=_fake_doctor,
+                running_fl_probe=lambda: (),
+                platform_name="win32",
+            )
+            doctor_out = doctor_controller.run_doctor(
+                user_data_dir=user_data,
+                midi_port="PostFader Loop",
+            )
+            self.assertEqual(doctor_out["overall"], "pass")
+            self.assertEqual(len(doctor_calls), 1)
+            doctor_env = doctor_calls[0]["environ"]
+            assert isinstance(doctor_env, dict)
+            self.assertEqual(doctor_env["FL_BRIDGE_ENABLE_WRITES"], "0")
+            self.assertEqual(doctor_env["FL_BRIDGE_MIDI_PORT"], "PostFader Loop")
+
+            update_res = controller.check_updates(
+                fetcher=lambda _url: json.dumps(
+                    {
+                        "tag_name": "v12.0.3",
+                        "html_url": "https://github.com/Heus-Sueh/postfader-fl-studio-mcp/releases/tag/v12.0.3",
+                    }
+                ).encode("utf-8")
+            )
+            self.assertEqual(update_res.status, "up_to_date")
+
+            unknown_apply = controller.apply_clients(
+                ["missing_client"],
+                user_data_dir=user_data,
+                midi_port="PostFader Loop",
+            )
+            self.assertEqual(unknown_apply[0].status, "refused")
+            self.assertEqual(controller.unregister_client("missing_client").status, "refused")
+
+            unreg = controller.unregister_client("claude_desktop_standard")
+            self.assertEqual(unreg.status, "removed")
+            self.assertTrue(unreg.changed)
+
+            raw_doctor = {
+                "overall": "pass",
+                "paths": {
+                    "user_data_root": os.fspath(user_data),
+                    "bridge_script": os.fspath(
+                        user_data / "Settings" / "Hardware" / "Universal Bridge" / "device_UniversalBridge.py"
+                    ),
+                },
+                "failures": [],
+            }
+            sanitized_text = sanitize_diagnostic_report(raw_doctor, home=fake_home)
+            self.assertNotIn(os.fspath(fake_home), sanitized_text)
+            self.assertIn("<USER_HOME>", sanitized_text)
+            parsed = json.loads(sanitized_text)
+            self.assertTrue(parsed["paths"]["user_data_root"].startswith("<USER_HOME>"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
