@@ -30,14 +30,16 @@ from PySide6.QtWidgets import (
 
 from ..client_config import render_claude_json
 from ..client_registry import ClientMutationResult, ClientRegistrationPlan
+from ..host_config import HostConfigurationError
+from ..setup_wizard import SetupError
 from ._ui_helpers import (
     CLIENT_STATE_PILL,
+    detach_tracked_workers,
     evaluate_doctor_report,
     retranslate_language_combo,
     set_style_property,
     start_tracked_worker,
     sync_language_combo,
-    wait_for_tracked_workers,
 )
 from .controller import GuiController, sanitize_diagnostic_report
 from .i18n import Language, save_language_preference, tr
@@ -94,11 +96,13 @@ class SetupWizardWindow(QMainWindow):
         self._bridge_feedback_key: str | None = None
         self._bridge_feedback_params: dict[str, object] = {}
         self._bridge_feedback_is_error = False
+        self._deploying_bridge = False
 
         self._client_plans: tuple[ClientRegistrationPlan, ...] = self._snapshot.clients
         self._client_checkboxes: dict[str, QCheckBox] = {}
         self._client_status_pills: dict[str, QLabel] = {}
         self._clients_feedback_text = ""
+        self._applying_clients = False
 
         self._last_doctor_report: dict[str, object] | None = None
         self._doctor_error: str | None = None
@@ -594,7 +598,8 @@ class SetupWizardWindow(QMainWindow):
     def _update_navigation_buttons(self) -> None:
         current = self.stack.currentIndex()
         if current == 0:
-            can_advance = bool(self.user_data_edit.text().strip())
+            raw = self.user_data_edit.text().strip()
+            can_advance = bool(raw) and Path(raw).is_absolute()
         elif current == 1:
             can_advance = bool(self.selected_midi_port())
         else:
@@ -779,7 +784,9 @@ class SetupWizardWindow(QMainWindow):
         set_style_property(self.bridge_status_pill, "pill", pill_kind)
         self.bridge_status_pill.setText(tr(pill_key, lang))
         self.bridge_status_label.setText(tr(status_key, lang, target=target))
-        self.install_bridge_button.setEnabled(action in ("install", "update_with_backup"))
+        self.install_bridge_button.setEnabled(
+            not self._deploying_bridge and action in ("install", "update_with_backup")
+        )
 
         if self._bridge_feedback_key is not None:
             banner_kind = "error" if self._bridge_feedback_is_error else "success"
@@ -792,14 +799,17 @@ class SetupWizardWindow(QMainWindow):
             self.bridge_feedback_banner.hide()
 
     def _deploy_bridge(self) -> None:
+        if self._deploying_bridge:
+            return
         user_data = self.selected_user_data_dir()
-        self.install_bridge_button.setEnabled(False)
+        self._deploying_bridge = True
         self._bridge_feedback_key = "wizard.step3.deploying"
         self._bridge_feedback_params = {}
         self._bridge_feedback_is_error = False
         self._render_step3_status()
 
         def _done(outcome: Any) -> None:
+            self._deploying_bridge = False
             target = os.fspath(outcome.get("target", user_data))
             changed = bool(outcome.get("changed"))
             backup = outcome.get("backup")
@@ -822,15 +832,22 @@ class SetupWizardWindow(QMainWindow):
                 )
 
         def _err(message: str) -> None:
+            self._deploying_bridge = False
             self._bridge_feedback_key = "wizard.step3.deploy_error"
             self._bridge_feedback_params = {"error": message}
             self._bridge_feedback_is_error = True
             self._refresh_bridge_plan()
 
+        def _finished() -> None:
+            if self._deploying_bridge:
+                self._deploying_bridge = False
+                self._render_step3_status()
+
         self._start_worker(
             lambda: self._controller.deploy_bridge(user_data),
             on_success=_done,
             on_error=_err,
+            on_finished=_finished,
         )
 
     # --- Step 4 handlers ---
@@ -958,7 +975,9 @@ class SetupWizardWindow(QMainWindow):
             except Exception:
                 pass
         self.client_preview_edit.setPlainText("\n\n".join(preview_sections))
-        self.apply_clients_button.setEnabled(any_actionable)
+        self.apply_clients_button.setEnabled(
+            not self._applying_clients and any_actionable
+        )
         self.clients_feedback_label.setText(self._clients_feedback_text)
 
     def _on_client_preview_toggled(self, checked: bool) -> None:
@@ -983,18 +1002,32 @@ class SetupWizardWindow(QMainWindow):
     def _copy_other_client_config(self) -> None:
         port = self.selected_midi_port()
         if not port:
+            self._clients_feedback_text = tr("wizard.step4.no_midi_port", self._language)
+            self.clients_feedback_label.setText(self._clients_feedback_text)
             return
-        facts = self._controller.build_facts(
-            user_data_dir=self.selected_user_data_dir(),
-            midi_port=port,
-        )
+        try:
+            facts = self._controller.build_facts(
+                user_data_dir=self.selected_user_data_dir(),
+                midi_port=port,
+            )
+            rendered = render_claude_json(facts)
+        except (HostConfigurationError, SetupError, OSError, ValueError) as exc:
+            self._clients_feedback_text = tr(
+                "wizard.step4.apply_error",
+                self._language,
+                error=str(exc),
+            )
+            self.clients_feedback_label.setText(self._clients_feedback_text)
+            return
         clipboard = QApplication.clipboard()
         if clipboard is not None:
-            clipboard.setText(render_claude_json(facts))
+            clipboard.setText(rendered)
         self._clients_feedback_text = tr("wizard.step4.config_copied", self._language)
         self.clients_feedback_label.setText(self._clients_feedback_text)
 
     def _apply_selected_clients(self) -> None:
+        if self._applying_clients:
+            return
         selected_ids = [
             client_id
             for client_id, checkbox in self._client_checkboxes.items()
@@ -1007,11 +1040,13 @@ class SetupWizardWindow(QMainWindow):
 
         port = self.selected_midi_port()
         user_data = self.selected_user_data_dir()
+        self._applying_clients = True
         self.apply_clients_button.setEnabled(False)
         self._clients_feedback_text = tr("wizard.step4.applying", self._language)
         self.clients_feedback_label.setText(self._clients_feedback_text)
 
         def _done(results: Any) -> None:
+            self._applying_clients = False
             typed_results: tuple[ClientMutationResult, ...] = tuple(results)
             parts = [
                 f"{item.client_id}: {tr(f'client.mutation.{item.status}', self._language)}"
@@ -1025,12 +1060,18 @@ class SetupWizardWindow(QMainWindow):
             self._refresh_client_plans()
 
         def _err(message: str) -> None:
+            self._applying_clients = False
             self._clients_feedback_text = tr(
                 "wizard.step4.apply_error",
                 self._language,
                 error=message,
             )
             self._refresh_client_plans()
+
+        def _finished() -> None:
+            if self._applying_clients:
+                self._applying_clients = False
+                self._render_client_cards()
 
         self._start_worker(
             lambda: self._controller.apply_clients(
@@ -1040,6 +1081,7 @@ class SetupWizardWindow(QMainWindow):
             ),
             on_success=_done,
             on_error=_err,
+            on_finished=_finished,
         )
 
     # --- Step 5 handlers ---
@@ -1121,5 +1163,5 @@ class SetupWizardWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
-        wait_for_tracked_workers(self._workers)
+        detach_tracked_workers(self._workers)
         super().closeEvent(event)

@@ -1,11 +1,14 @@
-"""Headless PySide6 smoke tests for SetupWizardWindow, DashboardWindow, and app.main."""
+"""Headless PySide6 smoke tests and worker-detachment lifecycle tests."""
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -49,6 +52,7 @@ def _make_hermetic_controller(
     *,
     midi_choices: tuple[str, ...] = ("PostFader Loop",),
     update_result: object | None = None,
+    doctor_collector: object | None = None,
 ):
     from fl_studio_mcp.gui.controller import GuiController, UpdateCheckResult
 
@@ -88,7 +92,9 @@ def _make_hermetic_controller(
         install_root=root,
         interpreter=Path(sys.executable),
         midi_probe=lambda: {"in": list(midi_choices), "out": list(midi_choices)},
-        doctor_collector=_fake_doctor,
+        doctor_collector=(
+            _fake_doctor if doctor_collector is None else doctor_collector  # type: ignore[arg-type]
+        ),
         running_fl_probe=lambda: (),
         platform_name="win32",
         appdata=appdata,
@@ -97,6 +103,133 @@ def _make_hermetic_controller(
         which=lambda _name: None,
     )
     return controller, user_data
+
+
+class GuiHelperLifecycleTests(unittest.TestCase):
+    def test_start_and_detach_tracked_workers_without_owner_parenting(self) -> None:
+        class _FakeSignal:
+            def __init__(self) -> None:
+                self._slots: list[object] = []
+
+            def connect(self, slot: object) -> None:
+                self._slots.append(slot)
+
+            def disconnect(self, slot: object) -> None:
+                if slot not in self._slots:
+                    raise RuntimeError("not connected")
+                self._slots.remove(slot)
+
+            def emit(self, *args: object) -> None:
+                for slot in list(self._slots):
+                    slot(*args)  # type: ignore[operator]
+
+        created_workers: list["_FakeTaskWorker"] = []
+
+        class _FakeTaskWorker:
+            def __init__(self, fn, parent=None) -> None:
+                self.fn = fn
+                self.parent = parent
+                self.succeeded = _FakeSignal()
+                self.failed = _FakeSignal()
+                self.finished = _FakeSignal()
+                self.running = False
+                self.deleted = False
+                self.wait_calls: list[int] = []
+                created_workers.append(self)
+
+            def start(self) -> None:
+                self.running = True
+
+            def isRunning(self) -> bool:
+                return self.running
+
+            def wait(self, timeout_ms: int) -> bool:
+                self.wait_calls.append(timeout_ms)
+                self.running = False
+                return True
+
+            def deleteLater(self) -> None:
+                self.deleted = True
+
+            def finish_with_value(self, value: object) -> None:
+                self.running = False
+                self.succeeded.emit(value)
+                self.finished.emit()
+
+        if _HAS_PYSIDE6:
+            helpers = importlib.import_module("fl_studio_mcp.gui._ui_helpers")
+            self._exercise_worker_detachment(helpers, _FakeTaskWorker)
+            return
+
+        fake_qtwidgets = types.ModuleType("PySide6.QtWidgets")
+        fake_qtwidgets.QComboBox = object  # type: ignore[attr-defined]
+        fake_qtwidgets.QWidget = object  # type: ignore[attr-defined]
+        fake_pyside6 = types.ModuleType("PySide6")
+        fake_pyside6.QtWidgets = fake_qtwidgets  # type: ignore[attr-defined]
+
+        saved_modules = {
+            name: sys.modules.get(name)
+            for name in ("PySide6", "PySide6.QtWidgets", "fl_studio_mcp.gui._ui_helpers")
+        }
+        try:
+            sys.modules["PySide6"] = fake_pyside6
+            sys.modules["PySide6.QtWidgets"] = fake_qtwidgets
+            sys.modules.pop("fl_studio_mcp.gui._ui_helpers", None)
+            helpers = importlib.import_module("fl_studio_mcp.gui._ui_helpers")
+            self._exercise_worker_detachment(helpers, _FakeTaskWorker)
+        finally:
+            for name, original in saved_modules.items():
+                if original is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = original
+
+    def _exercise_worker_detachment(self, helpers: object, fake_worker_cls: type) -> None:
+        with mock.patch.object(helpers, "TaskWorker", fake_worker_cls):
+            owner_workers: set[object] = set()
+            closing = False
+            results: list[object] = []
+            finished_hits: list[bool] = []
+
+            worker = helpers.start_tracked_worker(  # type: ignore[attr-defined]
+                object(),
+                owner_workers,
+                lambda: closing,
+                lambda: "ok",
+                on_success=results.append,
+                on_error=lambda _e: None,
+                on_finished=lambda: finished_hits.append(True),
+            )
+            self.assertIsNone(worker.parent)
+            self.assertIn(worker, owner_workers)
+            self.assertIn(worker, helpers._LIVE_WORKERS)  # type: ignore[attr-defined]
+
+            # Simulate closing owner while worker is still running
+            closing = True
+            helpers.detach_tracked_workers(owner_workers)  # type: ignore[attr-defined]
+            self.assertEqual(owner_workers, set())
+            self.assertIn(worker, helpers._LIVE_WORKERS)  # type: ignore[attr-defined]
+
+            # Late completion must not call detached owner slots, but must free global state
+            worker.finish_with_value("late-result")
+            self.assertEqual(results, [])
+            self.assertEqual(finished_hits, [])
+            self.assertTrue(worker.deleted)
+            self.assertNotIn(worker, helpers._LIVE_WORKERS)  # type: ignore[attr-defined]
+
+            # Process-exit wait drains any still-running live worker
+            worker2 = helpers.start_tracked_worker(  # type: ignore[attr-defined]
+                object(),
+                owner_workers,
+                lambda: False,
+                lambda: "ok2",
+                on_success=results.append,
+                on_error=lambda _e: None,
+            )
+            self.assertTrue(worker2.isRunning())
+            helpers.wait_for_live_workers(timeout_ms=12000)  # type: ignore[attr-defined]
+            self.assertEqual(worker2.wait_calls, [12000])
+            self.assertEqual(helpers._LIVE_WORKERS, set())  # type: ignore[attr-defined]
 
 
 @unittest.skipUnless(_HAS_PYSIDE6, "PySide6 not installed")
@@ -188,6 +321,98 @@ class GuiSmokeTests(unittest.TestCase):
                 wizard.close()
                 qt_app.processEvents()
 
+    def test_wizard_step1_path_validation_deploy_guard_and_safe_close_with_slow_worker(self) -> None:
+        from fl_studio_mcp.gui._ui_helpers import wait_for_live_workers
+        from fl_studio_mcp.gui.wizard import SetupWizardWindow
+
+        qt_app = _ensure_qt_app()
+        with tempfile.TemporaryDirectory(prefix="postfader-smoke-guards-") as raw:
+            root = Path(raw)
+            deploy_started = threading.Event()
+            deploy_release = threading.Event()
+            doctor_started = threading.Event()
+            doctor_release = threading.Event()
+
+            def _slow_doctor(**_kwargs: object) -> dict[str, object]:
+                doctor_started.set()
+                doctor_release.wait(timeout=5.0)
+                return {
+                    "overall": "pass",
+                    "live": {
+                        "status": "connected",
+                        "bridge_mode": "read_only",
+                        "verified_writes_enabled": False,
+                        "read_only_bridge": True,
+                    },
+                    "failures": [],
+                }
+
+            controller, user_data = _make_hermetic_controller(
+                root,
+                doctor_collector=_slow_doctor,
+            )
+            real_deploy = controller.deploy_bridge
+
+            def _slow_deploy(target_dir: Path) -> dict[str, object]:
+                deploy_started.set()
+                deploy_release.wait(timeout=5.0)
+                return real_deploy(target_dir)
+
+            controller.deploy_bridge = _slow_deploy  # type: ignore[method-assign]
+
+            wizard = SetupWizardWindow(
+                controller=controller,
+                language="en",
+                settings_path=root / "gui-settings.json",
+            )
+            try:
+                wizard.show()
+                qt_app.processEvents()
+
+                # Relative path must disable Next on Step 1
+                wizard.user_data_edit.setText("relative/fl-studio")
+                qt_app.processEvents()
+                self.assertFalse(wizard.next_button.isEnabled())
+
+                # Calling _copy_other_client_config with relative path must not raise
+                wizard.go_to_step(3)
+                qt_app.processEvents()
+                wizard._copy_other_client_config()
+                self.assertTrue(bool(wizard.clients_feedback_label.text()))
+
+                # Restore valid absolute path and verify Step 3 button stays disabled while worker runs
+                wizard.go_to_step(0)
+                wizard.user_data_edit.setText(os.fspath(user_data))
+                qt_app.processEvents()
+                self.assertTrue(wizard.next_button.isEnabled())
+
+                wizard.go_to_step(2)
+                qt_app.processEvents()
+                self.assertTrue(wizard.install_bridge_button.isEnabled())
+                wizard.install_bridge_button.click()
+                self.assertTrue(deploy_started.wait(timeout=2.0))
+                self.assertFalse(wizard.install_bridge_button.isEnabled())
+                wizard.set_language("pt-BR")
+                qt_app.processEvents()
+                self.assertFalse(wizard.install_bridge_button.isEnabled())
+                deploy_release.set()
+                _wait_for_workers(wizard, qt_app)
+                self.assertEqual(wizard.bridge_status_pill.property("pill"), "ok")
+
+                # Close while slow doctor worker is blocked -> must detach without hanging
+                wizard.go_to_step(4)
+                wizard.test_connection_button.click()
+                self.assertTrue(doctor_started.wait(timeout=2.0))
+                wizard.close()
+                qt_app.processEvents()
+                self.assertFalse(wizard.has_running_workers())
+                self.assertIsNone(wizard._last_doctor_report)
+            finally:
+                deploy_release.set()
+                doctor_release.set()
+                wait_for_live_workers(timeout_ms=5000)
+                qt_app.processEvents()
+
     def test_wizard_empty_midi_and_clients_manager_dialog(self) -> None:
         from fl_studio_mcp.gui.dashboard import DashboardWindow
         from fl_studio_mcp.gui.wizard import SetupWizardWindow
@@ -213,8 +438,16 @@ class GuiSmokeTests(unittest.TestCase):
 
             ctrl, user_data = _make_hermetic_controller(root)
             ctrl.deploy_bridge(user_data)
+            ctrl.apply_clients(
+                ["claude_desktop_standard"],
+                user_data_dir=user_data,
+                midi_port="PostFader Loop",
+            )
+
+            # Even with NO MIDI ports detected, disconnecting in dialog must refresh row state
+            no_midi_ctrl, _ = _make_hermetic_controller(root, midi_choices=())
             dashboard = DashboardWindow(
-                controller=ctrl,
+                controller=no_midi_ctrl,
                 language="en",
                 settings_path=root / "gui-settings.json",
             )
@@ -225,14 +458,24 @@ class GuiSmokeTests(unittest.TestCase):
                 try:
                     dialog.show()
                     qt_app.processEvents()
-                    dialog._connect_or_update("claude_desktop_standard")
-                    _wait_for_workers(dialog, qt_app)
-                    snapshot_after_connect = ctrl.inspect_dashboard(user_data_dir=user_data)
-                    self.assertTrue(snapshot_after_connect.is_configured)
+                    self.assertEqual(
+                        next(
+                            p.state
+                            for p in dialog._plans
+                            if p.target.client_id == "claude_desktop_standard"
+                        ),
+                        "current",
+                    )
                     dialog._disconnect_client("claude_desktop_standard")
                     _wait_for_workers(dialog, qt_app)
-                    snapshot_after_disconnect = ctrl.inspect_dashboard(user_data_dir=user_data)
-                    self.assertFalse(snapshot_after_disconnect.is_configured)
+                    self.assertEqual(
+                        next(
+                            p.state
+                            for p in dialog._plans
+                            if p.target.client_id == "claude_desktop_standard"
+                        ),
+                        "not_registered",
+                    )
                 finally:
                     dialog.close()
                     qt_app.processEvents()

@@ -32,12 +32,12 @@ from ..client_registry import ClientMutationResult, ClientRegistrationPlan
 from ..host_config import midi_port_query
 from ._ui_helpers import (
     CLIENT_STATE_PILL,
+    detach_tracked_workers,
     evaluate_doctor_report,
     retranslate_language_combo,
     set_style_property,
     start_tracked_worker,
     sync_language_combo,
-    wait_for_tracked_workers,
 )
 from .controller import (
     DashboardSnapshot,
@@ -221,8 +221,14 @@ class ClientsManagerDialog(QDialog):
                     midi_port=port,
                 )
             except Exception:
+                self._snapshot = self._controller.inspect_dashboard(
+                    user_data_dir=self._snapshot.user_data_dir,
+                )
                 self._plans = self._snapshot.clients
         else:
+            self._snapshot = self._controller.inspect_dashboard(
+                user_data_dir=self._snapshot.user_data_dir,
+            )
             self._plans = self._snapshot.clients
         self._render_client_rows()
         self._render_cli_commands()
@@ -435,12 +441,12 @@ class ClientsManagerDialog(QDialog):
 
     def done(self, result: int) -> None:
         self._closing = True
-        wait_for_tracked_workers(self._workers)
+        detach_tracked_workers(self._workers)
         super().done(result)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
-        wait_for_tracked_workers(self._workers)
+        detach_tracked_workers(self._workers)
         super().closeEvent(event)
 
 
@@ -1056,5 +1062,5 @@ class DashboardWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
-        wait_for_tracked_workers(self._workers)
+        detach_tracked_workers(self._workers)
         super().closeEvent(event)

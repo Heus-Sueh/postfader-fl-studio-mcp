@@ -23,6 +23,9 @@ CLIENT_STATE_PILL: dict[str, str] = {
     "cli_unavailable": "neutral",
 }
 
+_LIVE_WORKERS: set[TaskWorker] = set()
+_DETACH_HOOKS: dict[TaskWorker, Callable[[], None]] = {}
+
 
 def set_style_property(widget: QWidget, name: str, value: str) -> None:
     """Set a dynamic QSS property and re-polish the widget immediately."""
@@ -56,6 +59,13 @@ def retranslate_language_combo(combo: QComboBox, language: Language) -> None:
     combo.blockSignals(False)
 
 
+def _safe_disconnect(signal: Any, slot: Callable[..., Any]) -> None:
+    try:
+        signal.disconnect(slot)
+    except (RuntimeError, TypeError):
+        pass
+
+
 def start_tracked_worker(
     owner: QWidget,
     workers: set[TaskWorker],
@@ -66,38 +76,72 @@ def start_tracked_worker(
     on_error: Callable[[str], None],
     on_finished: Callable[[], None] | None = None,
 ) -> TaskWorker:
-    """Launch a ``TaskWorker``, retain it until finished, and guard close races."""
+    """Launch an unparented ``TaskWorker`` that survives window closure safely."""
 
-    worker = TaskWorker(fn, parent=owner)
+    del owner
+    worker = TaskWorker(fn, parent=None)
     workers.add(worker)
+    _LIVE_WORKERS.add(worker)
+    state = {"detached": False}
 
     def _handle_success(result: Any) -> None:
-        if not is_closing():
-            on_success(result)
+        if state["detached"] or is_closing():
+            return
+        on_success(result)
 
     def _handle_error(message: str) -> None:
-        if not is_closing():
-            on_error(message)
+        if state["detached"] or is_closing():
+            return
+        on_error(message)
 
-    def _handle_finished() -> None:
+    def _handle_owner_finished() -> None:
         workers.discard(worker)
-        if not is_closing() and on_finished is not None:
+        if state["detached"] or is_closing():
+            return
+        if on_finished is not None:
             on_finished()
-        worker.deleteLater()
 
+    def _handle_global_finished() -> None:
+        workers.discard(worker)
+        _LIVE_WORKERS.discard(worker)
+        _DETACH_HOOKS.pop(worker, None)
+        delete_later = getattr(worker, "deleteLater", None)
+        if callable(delete_later):
+            delete_later()
+
+    def _detach() -> None:
+        state["detached"] = True
+        _safe_disconnect(worker.succeeded, _handle_success)
+        _safe_disconnect(worker.failed, _handle_error)
+        _safe_disconnect(worker.finished, _handle_owner_finished)
+
+    _DETACH_HOOKS[worker] = _detach
     worker.succeeded.connect(_handle_success)
     worker.failed.connect(_handle_error)
-    worker.finished.connect(_handle_finished)
+    worker.finished.connect(_handle_owner_finished)
+    worker.finished.connect(_handle_global_finished)
     worker.start()
     return worker
 
 
-def wait_for_tracked_workers(workers: set[TaskWorker], timeout_ms: int = 5000) -> None:
-    """Wait for any still-running background workers before widget destruction."""
+def detach_tracked_workers(workers: set[TaskWorker]) -> None:
+    """Disconnect owner callbacks while allowing active workers to finish safely."""
 
     for worker in list(workers):
+        detach = _DETACH_HOOKS.pop(worker, None)
+        if detach is not None:
+            detach()
+        workers.discard(worker)
+
+
+def wait_for_live_workers(timeout_ms: int = 12000) -> None:
+    """Wait at process exit for any detached background workers to finish."""
+
+    for worker in list(_LIVE_WORKERS):
         if worker.isRunning():
             worker.wait(timeout_ms)
+        _LIVE_WORKERS.discard(worker)
+        _DETACH_HOOKS.pop(worker, None)
 
 
 def evaluate_doctor_report(

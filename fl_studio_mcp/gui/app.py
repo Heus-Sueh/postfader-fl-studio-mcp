@@ -188,3 +188,9 @@ def main(argv: list[str] | None = None) -> int:
         active = coordinator.active_window
         if active is not None and hasattr(active, "close"):
             active.close()
+        try:
+            from ._ui_helpers import wait_for_live_workers
+
+            wait_for_live_workers()
+        except ImportError:
+            pass
