@@ -212,16 +212,6 @@ DIAGNOSTIC_MESSAGES: dict[Language, dict[str, str]] = {
 
 
 def _system_locale_name() -> str | None:
-    try:
-        current = locale.getlocale()[0]
-    except (ValueError, locale.Error):
-        current = None
-    if current:
-        return current
-    for env_var in ("LC_ALL", "LC_MESSAGES", "LANG"):
-        value = os.environ.get(env_var, "").strip()
-        if value:
-            return value
     if os.name == "nt":
         windll = getattr(ctypes, "windll", None)
         if windll is not None:
@@ -232,6 +222,16 @@ def _system_locale_name() -> str | None:
                     return "pt_BR"
             except (AttributeError, OSError, ValueError):
                 pass
+    try:
+        current = locale.getlocale()[0]
+    except (ValueError, locale.Error):
+        current = None
+    if current:
+        return current
+    for env_var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        value = os.environ.get(env_var, "").strip()
+        if value:
+            return value
     return None
 
 
@@ -240,7 +240,7 @@ def detect_default_language(locale_name: str | None = None) -> Language:
 
     candidate = _system_locale_name() if locale_name is None else locale_name
     normalized = (candidate or "").strip().lower()
-    if normalized.startswith("pt"):
+    if normalized.startswith(("pt", "portuguese")):
         return "pt-BR"
     return "en"
 

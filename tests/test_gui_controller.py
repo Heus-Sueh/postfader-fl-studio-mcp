@@ -38,11 +38,28 @@ class GuiCoreTests(unittest.TestCase):
         self.assertEqual(i18n.detect_default_language("pt_BR"), "pt-BR")
         self.assertEqual(i18n.detect_default_language("pt-PT"), "pt-BR")
         self.assertEqual(i18n.detect_default_language("PT_BR.UTF-8"), "pt-BR")
+        self.assertEqual(i18n.detect_default_language("Portuguese_Brazil"), "pt-BR")
+        self.assertEqual(i18n.detect_default_language("Portuguese_Portugal"), "pt-BR")
         self.assertEqual(i18n.detect_default_language("en_US"), "en")
         self.assertEqual(i18n.detect_default_language("fr_FR"), "en")
-        with mock.patch.object(i18n.locale, "getlocale", return_value=("en_US", "UTF-8")):
-            with mock.patch.dict(os.environ, {}, clear=True):
-                self.assertEqual(i18n.detect_default_language(None), "en")
+        with mock.patch.object(i18n.os, "name", "posix"):
+            with mock.patch.object(i18n.locale, "getlocale", return_value=("en_US", "UTF-8")):
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(i18n.detect_default_language(None), "en")
+            with mock.patch.object(
+                i18n.locale, "getlocale", return_value=("Portuguese_Brazil", "1252")
+            ):
+                self.assertEqual(i18n.detect_default_language(None), "pt-BR")
+
+        fake_kernel32 = mock.Mock()
+        fake_kernel32.GetUserDefaultUILanguage.return_value = 0x0416
+        fake_windll = mock.Mock(kernel32=fake_kernel32)
+        with mock.patch.object(i18n.os, "name", "nt"):
+            with mock.patch.object(i18n.ctypes, "windll", fake_windll, create=True):
+                with mock.patch.object(
+                    i18n.locale, "getlocale", return_value=("English_United States", "1252")
+                ):
+                    self.assertEqual(i18n.detect_default_language(None), "pt-BR")
 
         self.assertEqual(
             set(i18n.TRANSLATIONS["pt-BR"]),
