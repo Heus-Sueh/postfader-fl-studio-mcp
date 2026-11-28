@@ -7,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -51,6 +52,34 @@ def _codex_server(
     }
 
 
+@contextmanager
+def _symlink_or_mock(
+    path: Path,
+    target: Path,
+    *,
+    target_is_directory: bool = False,
+):
+    """Create a real symlink when permitted, or simulate one on unprivileged Windows."""
+    try:
+        path.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError):
+        if target_is_directory:
+            (path / "LocalCache" / "Roaming" / "Claude").mkdir(
+                parents=True, exist_ok=True
+            )
+        else:
+            path.write_bytes(b'{"mcpServers": {}}\n')
+        real_is_symlink = Path.is_symlink
+
+        def _fake_is_symlink(self_path: Path) -> bool:
+            return self_path == path or real_is_symlink(self_path)
+
+        with mock.patch.object(Path, "is_symlink", _fake_is_symlink):
+            yield
+    else:
+        yield
+
+
 class ClientRegistryTests(unittest.TestCase):
     def test_discover_claude_desktop_standard_and_msix_both_listed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="postfader-discover-") as raw:
@@ -70,16 +99,31 @@ class ClientRegistryTests(unittest.TestCase):
             )
             msix_claude.mkdir(parents=True)
 
-            # A symlinked MSIX package must be ignored.
+            # A symlinked MSIX package must be ignored (both real symlinks and
+            # the unprivileged-Windows fallback).
+            symlink_target = base / "Claude_symlink_target"
+            (symlink_target / "LocalCache" / "Roaming" / "Claude").mkdir(parents=True)
             symlink_pkg = localappdata / "Packages" / "Claude_symlink"
-            symlink_pkg.symlink_to(base / "nonexistent-target")
-
-            targets = client_registry.discover_windows_clients(
-                appdata=appdata,
-                localappdata=localappdata,
-                home=home,
-                which=lambda _name: None,
-            )
+            fallback_pkg = localappdata / "Packages" / "Claude_symlink_fallback"
+            with _symlink_or_mock(
+                symlink_pkg, symlink_target, target_is_directory=True
+            ):
+                with mock.patch.object(
+                    Path,
+                    "symlink_to",
+                    side_effect=OSError(
+                        1314, "A required privilege is not held by the client"
+                    ),
+                ):
+                    with _symlink_or_mock(
+                        fallback_pkg, symlink_target, target_is_directory=True
+                    ):
+                        targets = client_registry.discover_windows_clients(
+                            appdata=appdata,
+                            localappdata=localappdata,
+                            home=home,
+                            which=lambda _name: None,
+                        )
 
         by_kind: dict[str, list[client_registry.ClientTarget]] = {}
         for target in targets:
@@ -210,15 +254,32 @@ class ClientRegistryTests(unittest.TestCase):
             real_target = root / "real_target.json"
             real_target.write_bytes(b'{"mcpServers": {}}\n')
             config_path.unlink()
-            config_path.symlink_to(real_target)
-            plan = client_registry.plan_client_registration(target, facts)
-            self.assertEqual(plan.state, "invalid_json")
-            self.assertEqual(plan.action, "refuse")
-            result = client_registry.apply_client_registration(target, facts)
-            self.assertEqual(result.status, "refused")
-            self.assertFalse(result.changed)
-            self.assertTrue(config_path.is_symlink())
-            self.assertEqual(real_target.read_bytes(), b'{"mcpServers": {}}\n')
+            with _symlink_or_mock(config_path, real_target):
+                plan = client_registry.plan_client_registration(target, facts)
+                self.assertEqual(plan.state, "invalid_json")
+                self.assertEqual(plan.action, "refuse")
+                result = client_registry.apply_client_registration(target, facts)
+                self.assertEqual(result.status, "refused")
+                self.assertFalse(result.changed)
+                self.assertTrue(config_path.is_symlink())
+                self.assertEqual(real_target.read_bytes(), b'{"mcpServers": {}}\n')
+
+            # 6d. Simulated unprivileged Windows symlink fallback (OSError on symlink_to)
+            if config_path.is_symlink() or config_path.exists():
+                config_path.unlink()
+            with mock.patch.object(
+                Path,
+                "symlink_to",
+                side_effect=OSError(1314, "A required privilege is not held by the client"),
+            ):
+                with _symlink_or_mock(config_path, real_target):
+                    plan = client_registry.plan_client_registration(target, facts)
+                    self.assertEqual(plan.state, "invalid_json")
+                    self.assertEqual(plan.action, "refuse")
+                    result = client_registry.apply_client_registration(target, facts)
+                    self.assertEqual(result.status, "refused")
+                    self.assertFalse(result.changed)
+                    self.assertTrue(config_path.is_symlink())
 
     def test_apply_json_preserves_other_servers_creates_backup_and_refuses_write_env(
         self,
