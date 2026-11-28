@@ -103,8 +103,9 @@ packages, a Claude Desktop extension, and Python distributions are available.
   virtual MIDI provider.
 - PostFader has no hosted PostFader service, no PostFader telemetry, and no
   automatic project save.
-- Standard ZIPs, Codex ZIPs, the Claude Desktop MCPB, and Python distributions
-  are separate package choices with documented boundaries.
+- The Windows GUI Installer, Standard ZIPs, Codex ZIPs, the Claude Desktop
+  MCPB, and Python distributions are separate package choices with documented
+  boundaries.
 
 ## Claims that must not be made
 
@@ -180,6 +181,7 @@ logs, timing evidence, and acceptance output outside the public repository.
 
 | Package | Intended user | Boundary to state clearly |
 | --- | --- | --- |
+| Windows GUI Installer (`PostFader-Setup-vX.Y.Z-win-x64.exe`) | Casual and desktop Windows users of Claude Desktop (standard or Microsoft Store/MSIX), Cursor, Codex, Claude Code, or other local `stdio` hosts | Per-user `%LOCALAPPDATA%\PostFader` install with embedded CPython 3.12 runtime and PySide6 GUI; always registers clients read-only. Unsigned `.exe` in v1 (may trigger Windows SmartScreen; verify with `PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt` and `gh attestation verify`). Does not bundle `loopMIDI` or any virtual MIDI driver, and FL Studio **Options → MIDI settings** remains manual. |
 | Standard Windows ZIP | Windows users of Claude Desktop, Claude Code, Cursor, OpenCode, T3 Code provider flows, Grok Build, or another local `stdio` host | Platform installer and guided setup; still requires FL Studio, the matching Universal Bridge, a virtual MIDI endpoint, and FL Studio MIDI configuration. |
 | Standard macOS ZIP | macOS users of the same local MCP hosts | Same platform/setup boundary as the Windows ZIP; the package does not install or configure the IAC bus for the user. |
 | Codex Windows ZIP | Codex CLI, IDE extension, or desktop Codex users on Windows | Adds Codex-specific guided registration after the same local platform setup. It is not a remote service and does not replace FL Studio, bridge, MIDI, or Python prerequisites. |
@@ -198,7 +200,7 @@ metadata. `—` means no submission has been made; it is not an acceptance.
 
 | Platform | Canonical destination | Update mechanism |
 | --- | --- | --- |
-| GitHub Releases | [Latest](https://github.com/synopsys0/postfader-fl-studio-mcp/releases/latest) | Tagged release workflow uploads four platform ZIPs, MCPB, wheel, sdist, SBOM, and checksums; publication must be verified. |
+| GitHub Releases | [Latest](https://github.com/synopsys0/postfader-fl-studio-mcp/releases/latest) | Tagged `release.yml` uploads four platform ZIPs, MCPB, wheel, sdist, SBOM, and checksums; the isolated `windows-installer.yml` workflow attaches `PostFader-Setup-vX.Y.Z-win-x64.exe`, `PostFader-vX.Y.Z-Windows-Installer-SBOM.cdx.json`, and `PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt`. Publication must be verified. |
 | PyPI | [Package](https://pypi.org/project/postfader-fl-studio-mcp/) | Trusted Publishing from the version tag; immutable versions cannot be replaced. |
 | Official MCP Registry | [Latest record](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.synopsys0%2Fpostfader-fl-studio-mcp/versions/latest) | OIDC publication after PyPI; verify the server and package versions. |
 | Glama | [Listing](https://glama.ai/mcp/servers/synopsys0/postfader-fl-studio-mcp) | Maintainer claimed; edit description and request repository sync after main is updated. There is no hosted FL Studio runtime release. |

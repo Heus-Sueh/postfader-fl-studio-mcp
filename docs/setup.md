@@ -22,6 +22,72 @@ it exists; installation still requires the expected parent layout.
 
 Quit FL Studio before deploying or replacing the bridge.
 
+### Windows GUI installer (recommended for most Windows users)
+
+For most Windows users of Claude Desktop, Cursor, Codex, or Claude Code, the
+recommended installation path is the per-user Windows GUI installer,
+`PostFader-Setup-vX.Y.Z-win-x64.exe`, from the
+[latest GitHub release](https://github.com/synopsys0/postfader-fl-studio-mcp/releases/latest).
+Legacy Windows/macOS ZIPs, PyPI, CLI (`postfader setup`), the MCP Registry,
+and the Claude Desktop `.mcpb` remain supported.
+
+- **Per-user install without admin elevation:** Installs under
+  `%LOCALAPPDATA%\PostFader` with no UAC administrator prompt, keeping a stable
+  path across upgrades. It bundles an embedded CPython 3.12 runtime, offline
+  pre-installed dependencies, and the PySide6 GUI, and adds a Start Menu
+  shortcut that launches `runtime\pythonw.exe -m fl_studio_mcp.gui` (plus an
+  optional Desktop shortcut). If `FL64.exe` or `FL.exe` is already running
+  during an upgrade, the installer warns you to close FL Studio before
+  proceeding.
+- **Unsigned v1 binary and SmartScreen:** In v1,
+  `PostFader-Setup-vX.Y.Z-win-x64.exe` is unsigned, so Windows SmartScreen may
+  show a warning until code signing is added. Verify the download before running
+  it in PowerShell using `PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt`
+  and GitHub artifact attestations:
+
+```powershell
+Get-FileHash .\PostFader-Setup-vX.Y.Z-win-x64.exe -Algorithm SHA256
+Get-Content .\PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt
+gh attestation verify PostFader-Setup-vX.Y.Z-win-x64.exe --repo synopsys0/postfader-fl-studio-mcp
+```
+
+- **What it still does not automate:** The Windows installer does **not** bundle
+  `loopMIDI` or any virtual MIDI driver, and configuring FL Studio under
+  **Options → MIDI settings** and reloading `Universal Bridge` remains a manual
+  step.
+- **5-step First-Run Wizard:** Launches automatically after installation (or via
+  `--first-run`) in `pt-BR` or `en` (auto-detected from the OS locale with a
+  manual language toggle):
+  1. Locate and verify the FL Studio user-data folder (`Settings\Hardware`).
+  2. Select an existing bidirectional virtual MIDI port (with a link to
+     `loopMIDI` if none is detected).
+  3. Deploy or update `device_UniversalBridge.py` with automatic backup.
+  4. Register selected AI clients, previewing planned changes first.
+  5. Follow the **Options → MIDI settings** checklist and run the live Doctor
+     connection test.
+- **Supported client auto-registration (always read-only):** The GUI never sets
+  `FL_BRIDGE_ENABLE_WRITES`, creates timestamped `.bak-` backups before
+  modifying JSON files, and fails closed by refusing conflicting existing
+  entries or invalid JSON:
+  - **Claude Desktop (standard):** `%APPDATA%\Claude\claude_desktop_config.json`
+  - **Claude Desktop (Microsoft Store / MSIX):**
+    `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\claude_desktop_config.json`
+  - **Cursor:** `%USERPROFILE%\.cursor\mcp.json`
+  - **Codex:** delegates to `codex mcp add` (add-only)
+  - **Claude Code:** delegates to `claude mcp add-json --scope user` (add-only)
+  - **Other MCP clients:** provides a copyable `claude-json` snippet
+- **Maintenance Dashboard & clean uninstall:** Later launches open the
+  Maintenance Dashboard with status cards, live Doctor checks, bridge updates,
+  client management, sanitized diagnostic report export, wizard re-run, and an
+  on-demand **Check for updates** button (opens a GitHub Releases link in your
+  browser only when clicked—zero startup network calls and zero telemetry).
+  Uninstalling through Windows **Apps & Features** cleanly removes
+  `%LOCALAPPDATA%\PostFader` and offers optional interactive cleanup prompts
+  (`fl_studio_mcp.gui.cleanup`) to remove PostFader JSON client entries and/or
+  `device_UniversalBridge.py`, saving `.bak-` backups first.
+
+### CLI and ZIP installation (Windows and macOS)
+
 Windows PowerShell:
 
 ```powershell

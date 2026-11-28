@@ -111,9 +111,13 @@ coverage.
 5. Verify PyPI shows the intended version and that the MCP Registry entry
    `io.github.synopsys0/postfader-fl-studio-mcp@X.Y.Z` is present.
 6. Verify the GitHub release has these assets: generic Windows/macOS ZIPs,
-   Codex Windows/macOS ZIPs, the `.mcpb`, one wheel, one source archive, and
-   `PostFader-vX.Y.Z-SBOM.cdx.json`, plus
-   `PostFader-vX.Y.Z-SHA256SUMS.txt`.
+   Codex Windows/macOS ZIPs, the `.mcpb`, one wheel, one source archive,
+   `PostFader-vX.Y.Z-SBOM.cdx.json`, and `PostFader-vX.Y.Z-SHA256SUMS.txt`,
+   plus the three Windows GUI installer assets attached by the isolated
+   `.github/workflows/windows-installer.yml` workflow:
+   `PostFader-Setup-vX.Y.Z-win-x64.exe`,
+   `PostFader-vX.Y.Z-Windows-Installer-SBOM.cdx.json`, and
+   `PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt`.
 
 Useful checks after publication:
 
@@ -122,7 +126,74 @@ gh release view vX.Y.Z --repo synopsys0/postfader-fl-studio-mcp
 python -m pip index versions postfader-fl-studio-mcp
 gh attestation verify PostFader-vX.Y.Z-macOS.zip \
   --repo synopsys0/postfader-fl-studio-mcp
+gh attestation verify PostFader-Setup-vX.Y.Z-win-x64.exe \
+  --repo synopsys0/postfader-fl-studio-mcp
 ```
+
+And on Windows PowerShell, verify the standalone installer SHA-256 digest:
+
+```powershell
+Get-FileHash .\PostFader-Setup-vX.Y.Z-win-x64.exe -Algorithm SHA256
+Get-Content .\PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt
+```
+
+### Windows GUI installer workflow (`.github/workflows/windows-installer.yml`)
+
+The Windows GUI installer is built and published by an isolated workflow,
+`.github/workflows/windows-installer.yml`, so its embedded runtime and Inno
+Setup 6 build never block or alter `release.yml` artifacts:
+
+- **Triggers:** `workflow_dispatch`, `pull_request` touching the GUI, client
+  registry, `installer/**`, `scripts/build_windows_runtime.py`,
+  `docs/assets/postfader-icon.svg`, or the workflow itself, and `v*` tag pushes.
+- **Build and hermetic smoke test (`windows-latest`):** Verifies the tag
+  matches `pyproject.toml`, runs `check_public_tree.py`, Ruff, Pyright,
+  `run_safe_tests.py`, and headless PySide6 tests (`test_client_registry.py`,
+  `test_gui_controller.py`, `test_gui_smoke.py`), builds the wheel, stages the
+  embedded CPython 3.12 runtime + icon + notices via
+  `scripts/build_windows_runtime.py`, compiles
+  `installer/windows/postfader.iss` with Inno Setup 6, and runs an end-to-end
+  silent install/uninstall smoke test (`/VERYSILENT`, checking
+  `install-manifest.json`, `runtime\python.exe`, `postfader-doctor.exe --help`,
+  `python -m fl_studio_mcp.gui --smoke-exit`, and full directory removal on
+  silent uninstall). It also generates the Windows-specific CycloneDX SBOM,
+  `SHA256SUMS`, and winget manifests as workflow artifacts.
+- **Tag-only release publication (`ubuntu-latest`):** Verifies the exact 3
+  assets and `SHA256SUMS`, emits GitHub build-provenance and SBOM attestations,
+  and attaches **only** the 3 Windows installer assets to the matching GitHub
+  Release:
+  - `PostFader-Setup-vX.Y.Z-win-x64.exe`
+  - `PostFader-vX.Y.Z-Windows-Installer-SBOM.cdx.json`
+  - `PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt`
+
+### Manual Windows 11 + FL Studio 2026 live qualification checklist
+
+Hermetic CI and the silent install/uninstall smoke test do **not** test a live
+FL Studio instance. Before announcing a Windows GUI installer release to end
+users, complete this manual qualification pass on a clean Windows 11 machine
+with FL Studio 2026:
+
+1. Download `PostFader-Setup-vX.Y.Z-win-x64.exe` and
+   `PostFader-vX.Y.Z-Windows-Installer-SHA256SUMS.txt` from the GitHub
+   Release; verify the SHA-256 digest with `Get-FileHash` and run
+   `gh attestation verify PostFader-Setup-vX.Y.Z-win-x64.exe --repo synopsys0/postfader-fl-studio-mcp`.
+2. Run the interactive installer as a standard user (expect a Windows
+   SmartScreen prompt while v1 is unsigned), confirm installation under
+   `%LOCALAPPDATA%\PostFader` without UAC elevation, and verify the upgrade
+   prompt when `FL64.exe`/`FL.exe` is running.
+3. Walk through all 5 steps of the First-Run Wizard in both `pt-BR` and `en`:
+   FL Studio user-data detection, virtual MIDI port selection against a real
+   `loopMIDI` port, `device_UniversalBridge.py` deployment, fail-closed MCP
+   client registration (read-only config, `.bak-` backup, conflict/invalid-JSON
+   refusal), and manual FL Studio **Options → MIDI settings** + script reload.
+4. Run the live Doctor check from the GUI and confirm read-only mode
+   (`verified_writes_enabled: false`), verify a connected MCP client can
+   inspect the live FL Studio 2026 project, and test sanitized diagnostic
+   export plus the on-demand **Check for updates** browser link.
+5. Uninstall from Windows **Apps & Features**, testing the optional interactive
+   cleanup prompts (`fl_studio_mcp.gui.cleanup`), and confirm
+   `%LOCALAPPDATA%\PostFader` is removed cleanly while backups of modified
+   configs or bridge files are preserved.
 
 If GitHub CLI authentication and repository permissions are available, replace
 the generated release body with the reviewed page:
