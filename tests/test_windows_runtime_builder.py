@@ -555,6 +555,28 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
         sbom_pos = build_section.find("build_windows_installer_sbom")
         self.assertGreater(sbom_pos, iscc_pos)
 
+        # Multi-line pwsh install/test steps must enforce native-command failure and verify PySide6.
+        self.assertIn("Install build, test, and static quality tools (without PySide6)", build_section)
+        self.assertIn("Install GUI extra and run headless PySide6 smoke tests", build_section)
+        dev_step, rest_after_dev = build_section.split(
+            "Install build, test, and static quality tools (without PySide6)", 1
+        )
+        del dev_step
+        dev_block, _after_dev = rest_after_dev.split("- name: Run Ruff lint", 1)
+        _before_gui, rest_from_gui = build_section.split(
+            "Install GUI extra and run headless PySide6 smoke tests", 1
+        )
+        gui_block, _rest = rest_from_gui.split("- name: Build wheel", 1)
+        for block_name, block in (("dev_install", dev_block), ("gui_smoke", gui_block)):
+            self.assertIn("shell: pwsh", block, msg=block_name)
+            self.assertIn("$ErrorActionPreference = 'Stop'", block, msg=block_name)
+            self.assertIn(
+                "$PSNativeCommandUseErrorActionPreference = $true",
+                block,
+                msg=block_name,
+            )
+        self.assertIn('python -c "import PySide6"', gui_block)
+
         # Publish job must run on ubuntu-latest, enforce tag version guard, attest, and upload only 3 assets.
         self.assertIn("runs-on: ubuntu-latest", publish_section)
         self.assertIn("needs: [build-and-smoke]", publish_section)
