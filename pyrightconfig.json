@@ -23,6 +23,7 @@
     "fl_studio_mcp/saved_project_render.py",
     "fl_studio_mcp/plugin_loading.py",
     "scripts/build_release_bundles.py",
+    "scripts/build_windows_runtime.py",
     "scripts/generate_creation_review_fixtures.py",
     "scripts/live_creation_review_acceptance.py"
   ],

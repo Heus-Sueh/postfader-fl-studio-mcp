@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">PostFader</title>
+  <desc id="desc">PostFader mixer faders and level meters icon.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#1f2633"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffa53a"/>
+      <stop offset="1" stop-color="#ff5c6c"/>
+    </linearGradient>
+    <linearGradient id="meter" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#2fd17a"/>
+      <stop offset="0.7" stop-color="#ffd23f"/>
+      <stop offset="1" stop-color="#ff7a3c"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f6f9"/>
+      <stop offset="1" stop-color="#aeb6c2"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="48" fill="url(#bg)" stroke="#30363d" stroke-width="3"/>
+  <rect x="48" y="28" width="160" height="5" rx="2.5" fill="url(#accent)"/>
+  <g stroke="#ffffff" stroke-opacity="0.045" stroke-width="1">
+    <line x1="20" y1="84" x2="236" y2="84"/>
+    <line x1="20" y1="128" x2="236" y2="128"/>
+    <line x1="20" y1="172" x2="236" y2="172"/>
+  </g>
+  <g>
+    <rect x="54" y="54" width="10" height="152" rx="5" fill="#2b3344"/>
+    <rect x="72" y="108" width="8" height="98" rx="4" fill="url(#meter)"/>
+    <rect x="40" y="122" width="38" height="24" rx="6" fill="url(#cap)"/>
+    <rect x="46" y="133" width="26" height="2.5" rx="1" fill="#5b6475"/>
+
+    <rect x="114" y="54" width="10" height="152" rx="5" fill="#2b3344"/>
+    <rect x="132" y="74" width="8" height="132" rx="4" fill="url(#meter)"/>
+    <rect x="100" y="84" width="38" height="24" rx="6" fill="url(#cap)"/>
+    <rect x="106" y="95" width="26" height="2.5" rx="1" fill="#5b6475"/>
+
+    <rect x="174" y="54" width="10" height="152" rx="5" fill="#2b3344"/>
+    <rect x="192" y="136" width="8" height="70" rx="4" fill="url(#meter)"/>
+    <rect x="160" y="146" width="38" height="24" rx="6" fill="url(#cap)"/>
+    <rect x="166" y="157" width="26" height="2.5" rx="1" fill="#5b6475"/>
+  </g>
+</svg>

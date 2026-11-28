@@ -67,6 +67,7 @@ SAFE_TESTS = (
     "tests/test_package_hygiene.py",
     "tests/test_release_bundles.py",
     "tests/test_sbom.py",
+    "tests/test_windows_runtime_builder.py",
     "tests/test_mcpb.py",
     "tests/test_performance.py",
     "tests/test_workflows.py",
