@@ -6,10 +6,75 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from .controller import GuiController
 from .i18n import Language, load_language_preference
 from .theme import DARK_STYLESHEET
+
+
+class _WindowCoordinator:
+    """Manage active window lifetime and wizard <-> dashboard transitions."""
+
+    def __init__(
+        self,
+        *,
+        controller: GuiController,
+        language: Language,
+        settings_path: Path,
+    ) -> None:
+        self.controller = controller
+        self.language: Language = language
+        self.settings_path = settings_path
+        self.active_window: Any | None = None
+
+    def show_wizard(self) -> Any:
+        from .wizard import SetupWizardWindow
+
+        previous = self.active_window
+        wizard = SetupWizardWindow(
+            controller=self.controller,
+            language=self.language,
+            settings_path=self.settings_path,
+        )
+        setup_signal = getattr(wizard, "setup_completed", None)
+        if setup_signal is not None and hasattr(setup_signal, "connect"):
+            setup_signal.connect(self.show_dashboard)
+        lang_signal = getattr(wizard, "language_changed", None)
+        if lang_signal is not None and hasattr(lang_signal, "connect"):
+            lang_signal.connect(self._on_language_changed)
+        self.active_window = wizard
+        wizard.show()
+        if previous is not None and hasattr(previous, "close"):
+            previous.close()
+        return wizard
+
+    def show_dashboard(self) -> Any:
+        from .dashboard import DashboardWindow
+
+        previous = self.active_window
+        dashboard = DashboardWindow(
+            controller=self.controller,
+            language=self.language,
+            settings_path=self.settings_path,
+        )
+        reconfig_signal = getattr(dashboard, "reconfigure_requested", None)
+        if reconfig_signal is not None and hasattr(reconfig_signal, "connect"):
+            reconfig_signal.connect(self.show_wizard)
+        lang_signal = getattr(dashboard, "language_changed", None)
+        if lang_signal is not None and hasattr(lang_signal, "connect"):
+            lang_signal.connect(self._on_language_changed)
+        self.active_window = dashboard
+        dashboard.show()
+        if previous is not None and hasattr(previous, "close"):
+            previous.close()
+        return dashboard
+
+    def _on_language_changed(self, language: str) -> None:
+        if language == "pt-BR":
+            self.language = "pt-BR"
+        elif language == "en":
+            self.language = "en"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -101,25 +166,25 @@ def main(argv: list[str] | None = None) -> int:
         if icon_path.is_file() and not icon_path.is_symlink():
             qt_app.setWindowIcon(QIcon(os.fspath(icon_path)))
 
-    snapshot = controller.inspect_dashboard()
-    if args.first_run or not snapshot.is_configured:
-        from .wizard import SetupWizardWindow
-
-        window = SetupWizardWindow(
-            controller=controller,
-            language=language,
-            settings_path=settings_path,
-        )
+    coordinator = _WindowCoordinator(
+        controller=controller,
+        language=language,
+        settings_path=settings_path,
+    )
+    if args.first_run:
+        coordinator.show_wizard()
     else:
-        from .dashboard import DashboardWindow
+        snapshot = controller.inspect_dashboard()
+        if not snapshot.is_configured:
+            coordinator.show_wizard()
+        else:
+            coordinator.show_dashboard()
 
-        window = DashboardWindow(
-            controller=controller,
-            language=language,
-            settings_path=settings_path,
-        )
-
-    window.show()
     if args.smoke_exit:
         QTimer.singleShot(50, qt_app.quit)
-    return int(qt_app.exec())
+    try:
+        return int(qt_app.exec())
+    finally:
+        active = coordinator.active_window
+        if active is not None and hasattr(active, "close"):
+            active.close()
