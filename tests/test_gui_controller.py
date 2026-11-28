@@ -633,5 +633,243 @@ class GuiCleanupTests(unittest.TestCase):
                 self.assertEqual(cleanup.main([]), 2)
 
 
+class GuiPackagingAndEntryTests(unittest.TestCase):
+    def test_gui_app_main_reports_missing_pyside6_cleanly(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+        from fl_studio_mcp.gui import app
+
+        blocked = {
+            name: value
+            for name, value in sys.modules.items()
+            if name == "PySide6" or name.startswith("PySide6.")
+        }
+        stderr = io.StringIO()
+        try:
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "PySide6": None,
+                        "PySide6.QtCore": None,
+                        "PySide6.QtGui": None,
+                        "PySide6.QtWidgets": None,
+                    },
+                ),
+                redirect_stderr(stderr),
+            ):
+                exit_code = app.main([])
+        finally:
+            for key, value in blocked.items():
+                sys.modules[key] = value
+
+        self.assertEqual(exit_code, 1)
+        message = stderr.getvalue()
+        self.assertIn("postfader-fl-studio-mcp[gui]", message)
+        self.assertNotIn("Traceback", message)
+
+    def test_theme_palette_and_workers_without_pyside6(self) -> None:
+        from fl_studio_mcp.gui import theme
+
+        for hex_color in (
+            "#0d1117",
+            "#161b22",
+            "#1f2633",
+            "#30363d",
+            "#ffa53a",
+            "#ff5c6c",
+            "#2fd17a",
+            "#ffd23f",
+            "#9aa4b2",
+            "#f4f6f9",
+        ):
+            self.assertIn(hex_color, theme.DARK_STYLESHEET)
+
+        with mock.patch.dict(
+            sys.modules,
+            {"PySide6": None, "PySide6.QtCore": None},
+        ):
+            workers_mod = importlib.import_module("fl_studio_mcp.gui.workers")
+            importlib.reload(workers_mod)
+            with self.assertRaises(RuntimeError) as ctx:
+                workers_mod.TaskWorker(lambda: 42)
+            self.assertIn("postfader-fl-studio-mcp[gui]", str(ctx.exception))
+
+    def test_gui_app_main_dispatches_wizard_and_dashboard_with_mock_qt(self) -> None:
+        import types
+        from fl_studio_mcp.gui import app
+        from fl_studio_mcp.gui.controller import DashboardSnapshot
+
+        class _FakeQApplication:
+            _instance: "_FakeQApplication | None" = None
+
+            def __init__(self, argv: list[str]) -> None:
+                self.argv = argv
+                self.app_name = ""
+                self.stylesheet = ""
+                self.icon = None
+                self.exec_calls = 0
+                _FakeQApplication._instance = self
+
+            @classmethod
+            def instance(cls) -> "_FakeQApplication | None":
+                return cls._instance
+
+            def setApplicationName(self, name: str) -> None:
+                self.app_name = name
+
+            def setStyleSheet(self, qss: str) -> None:
+                self.stylesheet = qss
+
+            def setWindowIcon(self, icon: object) -> None:
+                self.icon = icon
+
+            def quit(self) -> None:
+                return None
+
+            def exec(self) -> int:
+                self.exec_calls += 1
+                return 0
+
+        timer_calls: list[tuple[int, object]] = []
+
+        class _FakeQTimer:
+            @staticmethod
+            def singleShot(msec: int, slot: object) -> None:
+                timer_calls.append((msec, slot))
+
+        class _FakeQIcon:
+            def __init__(self, path: str) -> None:
+                self.path = path
+
+        fake_qtcore = types.ModuleType("PySide6.QtCore")
+        fake_qtcore.QTimer = _FakeQTimer  # type: ignore[attr-defined]
+        fake_qtgui = types.ModuleType("PySide6.QtGui")
+        fake_qtgui.QIcon = _FakeQIcon  # type: ignore[attr-defined]
+        fake_qtwidgets = types.ModuleType("PySide6.QtWidgets")
+        fake_qtwidgets.QApplication = _FakeQApplication  # type: ignore[attr-defined]
+        fake_pyside6 = types.ModuleType("PySide6")
+        fake_pyside6.QtCore = fake_qtcore  # type: ignore[attr-defined]
+        fake_pyside6.QtGui = fake_qtgui  # type: ignore[attr-defined]
+        fake_pyside6.QtWidgets = fake_qtwidgets  # type: ignore[attr-defined]
+
+        created_windows: list[tuple[str, dict[str, object]]] = []
+
+        class _FakeWizard:
+            def __init__(self, **kwargs: object) -> None:
+                self.shown = False
+                created_windows.append(("wizard", kwargs))
+
+            def show(self) -> None:
+                self.shown = True
+
+        class _FakeDashboard:
+            def __init__(self, **kwargs: object) -> None:
+                self.shown = False
+                created_windows.append(("dashboard", kwargs))
+
+            def show(self) -> None:
+                self.shown = True
+
+        fake_wizard_mod = types.ModuleType("fl_studio_mcp.gui.wizard")
+        fake_wizard_mod.SetupWizardWindow = _FakeWizard  # type: ignore[attr-defined]
+        fake_dashboard_mod = types.ModuleType("fl_studio_mcp.gui.dashboard")
+        fake_dashboard_mod.DashboardWindow = _FakeDashboard  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory(prefix="postfader-gui-app-") as raw:
+            root = Path(raw)
+            (root / "assets").mkdir()
+            icon_file = root / "assets" / "postfader.ico"
+            icon_file.write_text("fake-ico", encoding="utf-8")
+            settings_file = root / "gui-settings.json"
+
+            fake_snapshot_unconfigured = DashboardSnapshot(
+                version="12.0.3",
+                user_data_dir=root,
+                user_data_exists=True,
+                bridge_status="missing",
+                bridge_target=root / "device_UniversalBridge.py",
+                fl_studio_running=False,
+                midi_choices=(),
+                clients=(),
+                is_configured=False,
+            )
+            fake_snapshot_configured = DashboardSnapshot(
+                version="12.0.3",
+                user_data_dir=root,
+                user_data_exists=True,
+                bridge_status="current",
+                bridge_target=root / "device_UniversalBridge.py",
+                fl_studio_running=False,
+                midi_choices=("Loop",),
+                clients=(),
+                is_configured=True,
+            )
+
+            fake_controller = mock.Mock()
+            fake_controller.inspect_dashboard.side_effect = [
+                fake_snapshot_unconfigured,
+                fake_snapshot_configured,
+                fake_snapshot_configured,
+            ]
+
+            with (
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "PySide6": fake_pyside6,
+                        "PySide6.QtCore": fake_qtcore,
+                        "PySide6.QtGui": fake_qtgui,
+                        "PySide6.QtWidgets": fake_qtwidgets,
+                        "fl_studio_mcp.gui.wizard": fake_wizard_mod,
+                        "fl_studio_mcp.gui.dashboard": fake_dashboard_mod,
+                    },
+                ),
+                mock.patch.object(app, "resolve_install_root", return_value=root),
+                mock.patch.object(app, "default_settings_path", return_value=settings_file),
+                mock.patch.object(app, "GuiController", return_value=fake_controller),
+            ):
+                rc1 = app.main(["--lang", "pt-BR", "--smoke-exit"])
+                rc2 = app.main(["--lang", "en"])
+                rc3 = app.main(["--first-run", "--lang", "en"])
+
+            self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+            self.assertEqual([kind for kind, _ in created_windows], ["wizard", "dashboard", "wizard"])
+            self.assertEqual(created_windows[0][1]["language"], "pt-BR")
+            self.assertEqual(created_windows[1][1]["language"], "en")
+            self.assertEqual(len(timer_calls), 1)
+            self.assertEqual(timer_calls[0][0], 50)
+            qt_app = _FakeQApplication.instance()
+            assert qt_app is not None
+            self.assertEqual(qt_app.app_name, "PostFader")
+            self.assertIn("#0d1117", qt_app.stylesheet)
+            self.assertIsNotNone(qt_app.icon)
+            self.assertEqual(qt_app.icon.path, os.fspath(icon_file))
+
+    def test_pyproject_declares_optional_gui_extra_without_core_pyside6(self) -> None:
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # Python 3.10
+            import tomli as tomllib
+
+        repo_root = Path(__file__).resolve().parents[1]
+        pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+
+        core_deps = pyproject["project"]["dependencies"]
+        self.assertFalse(
+            any("PySide6" in dep for dep in core_deps),
+            f"PySide6 must not be a core dependency: {core_deps!r}",
+        )
+
+        optional_gui = pyproject["project"]["optional-dependencies"]["gui"]
+        self.assertTrue(
+            any(dep.startswith("PySide6-Essentials") for dep in optional_gui),
+            f"Expected PySide6-Essentials in [project.optional-dependencies].gui: {optional_gui!r}",
+        )
+
+        packages = pyproject["tool"]["setuptools"]["packages"]
+        self.assertIn("fl_studio_mcp.gui", packages)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

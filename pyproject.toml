@@ -52,6 +52,9 @@ postfader-plugin-atlas = "fl_studio_mcp.plugin_atlas.cli:main"
 postfader-setup = "fl_studio_mcp.setup_wizard:main"
 
 [project.optional-dependencies]
+gui = [
+    "PySide6-Essentials>=6.8,<7",
+]
 test = [
     "tomli>=2; python_version < '3.11'",
 ]
@@ -83,6 +86,7 @@ packages = [
     "fl_studio_mcp._bridge",
     "fl_studio_mcp.creation_pipeline",
     "fl_studio_mcp.creation_review",
+    "fl_studio_mcp.gui",
     "fl_studio_mcp.plugin_atlas",
     "fl_studio_mcp.plugin_atlas_data",
     "fl_studio_mcp.sound_selection",

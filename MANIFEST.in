@@ -5,6 +5,7 @@ include SECURITY.md
 include CONTRIBUTING.md
 include .mcp.json.example
 recursive-include fl_studio_mcp/_bridge *.py
+recursive-include fl_studio_mcp/gui *.py
 recursive-include fl_studio_mcp/plugin_atlas *.py
 recursive-include fl_studio_mcp/plugin_atlas_data *.json
 recursive-include fl_studio_mcp/sound_selection *.py *.json
