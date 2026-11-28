@@ -24,11 +24,14 @@ class GuiCoreTests(unittest.TestCase):
             gui_pkg = importlib.import_module("fl_studio_mcp.gui")
             i18n_mod = importlib.import_module("fl_studio_mcp.gui.i18n")
             controller_mod = importlib.import_module("fl_studio_mcp.gui.controller")
+            cleanup_mod = importlib.import_module("fl_studio_mcp.gui.cleanup")
             importlib.reload(gui_pkg)
             importlib.reload(i18n_mod)
             importlib.reload(controller_mod)
+            importlib.reload(cleanup_mod)
             self.assertTrue(hasattr(i18n_mod, "tr"))
             self.assertTrue(hasattr(controller_mod, "GuiController"))
+            self.assertTrue(hasattr(cleanup_mod, "cleanup_clients"))
         for key, value in blocked.items():
             sys.modules[key] = value
 
@@ -375,6 +378,259 @@ class GuiCoreTests(unittest.TestCase):
             self.assertIn("<USER_HOME>", sanitized_text)
             parsed = json.loads(sanitized_text)
             self.assertTrue(parsed["paths"]["user_data_root"].startswith("<USER_HOME>"))
+
+
+class GuiCleanupTests(unittest.TestCase):
+    def test_cleanup_unregisters_postfader_json_clients_and_preserves_conflicts(self) -> None:
+        from fl_studio_mcp.gui.cleanup import cleanup_clients
+
+        with tempfile.TemporaryDirectory(prefix="postfader-cleanup-clients-") as raw:
+            root = Path(raw)
+            fake_home = root / "profile"
+            appdata = fake_home / "AppData" / "Roaming"
+            localappdata = fake_home / "AppData" / "Local"
+
+            claude_std_dir = appdata / "Claude"
+            claude_std_dir.mkdir(parents=True)
+            claude_std_cfg = claude_std_dir / "claude_desktop_config.json"
+            claude_std_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "fl-studio": {
+                                "command": "python",
+                                "args": ["-m", "fl_studio_mcp.mcp_server"],
+                                "env": {"FL_BRIDGE_MIDI_PORT": "PostFader Loop"},
+                            },
+                            "keep-me": {"command": "node", "args": ["keep.js"]},
+                        },
+                        "theme": "dark",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            msix_claude_dir = (
+                localappdata
+                / "Packages"
+                / "Claude_pzs8sxrjxfjjc"
+                / "LocalCache"
+                / "Roaming"
+                / "Claude"
+            )
+            msix_claude_dir.mkdir(parents=True)
+            msix_cfg = msix_claude_dir / "claude_desktop_config.json"
+            conflict_payload = {
+                "mcpServers": {
+                    "fl-studio": {
+                        "command": "npx",
+                        "args": ["-y", "unrelated-fl-mcp"],
+                    }
+                }
+            }
+            msix_cfg.write_text(json.dumps(conflict_payload), encoding="utf-8")
+
+            cursor_dir = fake_home / ".cursor"
+            cursor_dir.mkdir(parents=True)
+            cursor_cfg = cursor_dir / "mcp.json"
+            cursor_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "fl-studio": {
+                                "command": "python",
+                                "args": ["-m", "fl_studio_mcp.mcp_server"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            codex_dir = fake_home / ".codex"
+            codex_dir.mkdir(parents=True)
+            codex_cfg = codex_dir / "config.toml"
+            codex_original = '[mcp_servers.fl-studio]\ncommand = "python"\n'
+            codex_cfg.write_text(codex_original, encoding="utf-8")
+
+            def _fake_which(name: str) -> str | None:
+                if name in {"codex", "claude"}:
+                    return f"/mock/bin/{name}"
+                return None
+
+            with mock.patch("shutil.which", side_effect=_fake_which):
+                summary = cleanup_clients(
+                    appdata=appdata,
+                    localappdata=localappdata,
+                    home=fake_home,
+                )
+
+            self.assertTrue(summary["changed"])
+            removed = summary["removed"]
+            assert isinstance(removed, list)
+            self.assertEqual(set(removed), {"claude_desktop_standard", "cursor"})
+
+            refused = summary["refused"]
+            assert isinstance(refused, list)
+            self.assertEqual(refused, ["claude_desktop_msix"])
+
+            updated_std = json.loads(claude_std_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("fl-studio", updated_std["mcpServers"])
+            self.assertIn("keep-me", updated_std["mcpServers"])
+            self.assertEqual(updated_std["theme"], "dark")
+            self.assertTrue(
+                list(claude_std_dir.glob("claude_desktop_config.json.bak-*"))
+            )
+
+            updated_cursor = json.loads(cursor_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("fl-studio", updated_cursor["mcpServers"])
+            self.assertTrue(list(cursor_dir.glob("mcp.json.bak-*")))
+
+            self.assertEqual(
+                json.loads(msix_cfg.read_text(encoding="utf-8")),
+                conflict_payload,
+            )
+            self.assertFalse(list(msix_claude_dir.glob("claude_desktop_config.json.bak-*")))
+
+            self.assertEqual(codex_cfg.read_text(encoding="utf-8"), codex_original)
+            manual_clients = summary["manual_clients"]
+            assert isinstance(manual_clients, list)
+            manual_ids = {entry["client_id"] for entry in manual_clients}
+            self.assertEqual(manual_ids, {"codex", "claude_code"})
+            commands_by_id = {
+                entry["client_id"]: entry["command"] for entry in manual_clients
+            }
+            self.assertIn("codex mcp remove", commands_by_id["codex"])
+            self.assertIn("claude mcp remove", commands_by_id["claude_code"])
+
+    def test_cleanup_remove_bridge_creates_backup_and_is_idempotent(self) -> None:
+        from fl_studio_mcp.gui.cleanup import remove_bridge
+
+        with tempfile.TemporaryDirectory(prefix="postfader-cleanup-bridge-") as raw:
+            root = Path(raw)
+            user_data = root / "FL Studio"
+            bridge_dir = user_data / "Settings" / "Hardware" / "Universal Bridge"
+            bridge_dir.mkdir(parents=True)
+            bridge_file = bridge_dir / "device_UniversalBridge.py"
+            bridge_file.write_text("# bridge script\n", encoding="utf-8")
+            sibling_file = bridge_dir / "custom_notes.txt"
+            sibling_file.write_text("keep me\n", encoding="utf-8")
+
+            first = remove_bridge(user_data_dir=user_data)
+            self.assertTrue(first["changed"])
+            self.assertEqual(first["status"], "removed")
+            self.assertFalse(bridge_file.exists())
+            backups = list(bridge_dir.glob("device_UniversalBridge.py.bak-*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding="utf-8"), "# bridge script\n")
+            self.assertEqual(sibling_file.read_text(encoding="utf-8"), "keep me\n")
+
+            second = remove_bridge(user_data_dir=user_data)
+            self.assertFalse(second["changed"])
+            self.assertEqual(second["status"], "absent")
+            self.assertIsNone(second["backup"])
+            self.assertEqual(len(list(bridge_dir.glob("device_UniversalBridge.py.bak-*"))), 1)
+
+            # Symlinked bridge target must be refused without touching target bytes
+            real_file = root / "outside.py"
+            real_file.write_text("# outside\n", encoding="utf-8")
+            try:
+                bridge_file.symlink_to(real_file)
+                symlink_created = True
+            except (OSError, NotImplementedError):
+                bridge_file.write_text("# simulated symlink\n", encoding="utf-8")
+                symlink_created = False
+
+            if symlink_created:
+                refused = remove_bridge(user_data_dir=user_data)
+            else:
+                real_is_symlink = Path.is_symlink
+
+                def _fake_is_symlink(self_path: Path) -> bool:
+                    return self_path == bridge_file or real_is_symlink(self_path)
+
+                with mock.patch.object(Path, "is_symlink", _fake_is_symlink):
+                    refused = remove_bridge(user_data_dir=user_data)
+
+            self.assertFalse(refused["changed"])
+            self.assertEqual(refused["status"], "refused")
+            self.assertEqual(real_file.read_text(encoding="utf-8"), "# outside\n")
+
+    def test_cleanup_cli_exits_zero_with_json_summary(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from fl_studio_mcp.gui import cleanup
+
+        with tempfile.TemporaryDirectory(prefix="postfader-cleanup-cli-") as raw:
+            root = Path(raw)
+            fake_home = root / "profile"
+            appdata = fake_home / "AppData" / "Roaming"
+            localappdata = fake_home / "AppData" / "Local"
+            (appdata / "Claude").mkdir(parents=True)
+            cfg = appdata / "Claude" / "claude_desktop_config.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "fl-studio": {
+                                "command": "python",
+                                "args": ["-m", "fl_studio_mcp.mcp_server"],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            stdout = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "APPDATA": os.fspath(appdata),
+                        "LOCALAPPDATA": os.fspath(localappdata),
+                        "HOME": os.fspath(fake_home),
+                        "USERPROFILE": os.fspath(fake_home),
+                    },
+                ),
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch("shutil.which", return_value=None),
+                redirect_stdout(stdout),
+            ):
+                exit_code = cleanup.main(["--unregister-clients", "--json"])
+
+            self.assertEqual(exit_code, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertIn("clients", payload)
+            self.assertEqual(payload["clients"]["removed"], ["claude_desktop_standard"])
+            self.assertTrue(payload["clients"]["changed"])
+            updated = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("fl-studio", updated["mcpServers"])
+
+            user_data = fake_home / "Documents" / "Image-Line" / "FL Studio"
+            bridge_dir = user_data / "Settings" / "Hardware" / "Universal Bridge"
+            bridge_dir.mkdir(parents=True)
+            bridge_file = bridge_dir / "device_UniversalBridge.py"
+            bridge_file.write_text("# bridge\n", encoding="utf-8")
+
+            stdout_bridge = io.StringIO()
+            with redirect_stdout(stdout_bridge):
+                bridge_exit = cleanup.main(
+                    [
+                        "--remove-bridge",
+                        "--user-data-dir",
+                        os.fspath(user_data),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(bridge_exit, 0)
+            bridge_payload = json.loads(stdout_bridge.getvalue())
+            self.assertEqual(bridge_payload["bridge"]["status"], "removed")
+            self.assertTrue(bridge_payload["bridge"]["changed"])
+            self.assertFalse(bridge_file.exists())
+
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(cleanup.main([]), 2)
 
 
 if __name__ == "__main__":
