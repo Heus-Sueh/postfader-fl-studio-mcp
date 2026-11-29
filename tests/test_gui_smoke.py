@@ -101,6 +101,7 @@ def _make_hermetic_controller(
         localappdata=localappdata,
         home=fake_home,
         which=lambda _name: None,
+        settings_path=root / "gui-settings.json",
     )
     return controller, user_data
 
