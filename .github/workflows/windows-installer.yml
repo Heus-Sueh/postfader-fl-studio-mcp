@@ -83,10 +83,15 @@ jobs:
       - name: Run Ruff lint and import checks
         run: python -m ruff check fl_studio_mcp scripts
 
-      - name: Run Pyright baseline
+      - name: Run Pyright on Windows installer and GUI core modules
         run: >-
           python -m pyright --project pyrightconfig.json
           --pythonpath "${{ steps.setup-python.outputs.python-path }}"
+          fl_studio_mcp/client_registry.py
+          fl_studio_mcp/gui/i18n.py
+          fl_studio_mcp/gui/controller.py
+          fl_studio_mcp/gui/cleanup.py
+          scripts/build_windows_runtime.py
 
       - name: Run hermetic safe suite without PySide6
         run: python scripts/run_safe_tests.py
