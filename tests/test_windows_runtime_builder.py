@@ -144,6 +144,24 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
             )
             self.assertEqual(builder.inspect_staging_hygiene(staging), [])
 
+            # CPython stdlib and third-party site-packages tests/ directories are allowed,
+            # while top-level, runtime/tests, and fl_studio_mcp/tests must fail hygiene.
+            stdlib_tests = staging / "runtime" / "Lib" / "lib2to3" / "tests"
+            stdlib_tests.mkdir(parents=True)
+            third_party_tests = staging / "runtime" / "Lib" / "site-packages" / "other_pkg" / "tests"
+            third_party_tests.mkdir(parents=True)
+            self.assertEqual(builder.inspect_staging_hygiene(staging), [])
+
+            fl_tests = staging / "runtime" / "Lib" / "site-packages" / "fl_studio_mcp" / "tests"
+            fl_tests.mkdir(parents=True)
+            failures_fl_tests = builder.inspect_staging_hygiene(staging)
+            self.assertTrue(
+                any("fl_studio_mcp/tests" in item for item in failures_fl_tests),
+                msg=failures_fl_tests,
+            )
+            fl_tests.rmdir()
+            fl_tests.parent.rmdir()
+
             # Injecting tests/ must fail hygiene.
             (staging / "tests").mkdir()
             (staging / "tests" / "test_leak.py").write_text("x = 1\n", encoding="utf-8")
@@ -274,7 +292,8 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
             self.assertTrue(ico_path.is_file())
             self.assertEqual(mocked.call_count, 1)
             invoked_cmd = mocked.call_args.args[0]
-            self.assertEqual(invoked_cmd[1:3], ["-I", "-B"])
+            self.assertEqual(invoked_cmd[1:5], ["-I", "-B", "-X", "utf8"])
+            self.assertEqual(mocked.call_args.kwargs.get("encoding"), "utf-8")
             raw_ico = ico_path.read_bytes()
             reserved, ico_type, count = struct.unpack("<HHH", raw_ico[:6])
             self.assertEqual((reserved, ico_type, count), (0, 1, 4))
@@ -586,6 +605,7 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
             "render_winget_manifests",
             "Windows-Installer-SBOM.cdx.json",
             "Windows-Installer-SHA256SUMS.txt",
+            '"-X", "utf8", "-m", "pip", "inspect", "--local"',
         ):
             self.assertIn(required_check, build_section)
 

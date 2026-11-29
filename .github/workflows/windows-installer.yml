@@ -222,7 +222,7 @@ jobs:
 
           $env:PYTHONNOUSERSITE = '1'
           $env:QT_QPA_PLATFORM = 'offscreen'
-          $installedVersionLines = & $installedPython -I -B -c "import fl_studio_mcp; print(fl_studio_mcp.__version__)"
+          $installedVersionLines = & $installedPython -I -B -X utf8 -c "import fl_studio_mcp; print(fl_studio_mcp.__version__)"
           if ($LASTEXITCODE -ne 0) {
             throw "Installed Python version check failed with exit code $LASTEXITCODE"
           }
@@ -236,7 +236,7 @@ jobs:
             throw "Installed postfader-doctor --help failed with exit code $LASTEXITCODE"
           }
 
-          & $installedPython -I -B -m fl_studio_mcp.gui --smoke-exit
+          & $installedPython -I -B -X utf8 -m fl_studio_mcp.gui --smoke-exit
           if ($LASTEXITCODE -ne 0) {
             throw "Installed GUI --smoke-exit failed with exit code $LASTEXITCODE"
           }
@@ -262,24 +262,33 @@ jobs:
           $env:PYTHONNOUSERSITE = '1'
           $env:PYTHONUTF8 = '1'
           $env:PIP_DISABLE_PIP_VERSION_CHECK = '1'
-          $inspectFile = Join-Path $env:RUNNER_TEMP 'windows-pip-inspect.json'
-          $inspectLines = & build\windows-staging\runtime\python.exe -I -B -m pip inspect --local
-          if ($LASTEXITCODE -ne 0) {
-            throw "pip inspect --local failed with exit code $LASTEXITCODE"
-          }
-          [System.IO.File]::WriteAllText($inspectFile, ($inspectLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
           @'
           import hashlib
           import os
+          import subprocess
+          import sys
           from pathlib import Path
           import tomllib
 
+          sys.path.insert(0, os.getcwd())
           from scripts.build_windows_runtime import (
               PYTHON_STANDALONE_SPEC,
               build_windows_installer_sbom,
               render_winget_manifests,
           )
+
+          inspect_file = Path(os.environ["RUNNER_TEMP"]) / "windows-pip-inspect.json"
+          staged_python = Path("build") / "windows-staging" / "runtime" / "python.exe"
+          inspected = subprocess.run(
+              [os.fspath(staged_python), "-I", "-B", "-X", "utf8", "-m", "pip", "inspect", "--local"],
+              capture_output=True,
+              check=False,
+          )
+          if inspected.returncode != 0:
+              detail = (inspected.stderr or inspected.stdout).decode("utf-8", errors="replace").strip()
+              raise SystemExit(f"pip inspect --local failed ({inspected.returncode}): {detail}")
+          inspect_file.write_bytes(inspected.stdout)
 
           version = tomllib.loads(
               Path("pyproject.toml").read_text(encoding="utf-8")
@@ -291,7 +300,7 @@ jobs:
           sums_path = dist_dir / f"PostFader-v{version}-Windows-Installer-SHA256SUMS.txt"
 
           build_windows_installer_sbom(
-              inspection_path=Path(os.environ["RUNNER_TEMP"]) / "windows-pip-inspect.json",
+              inspection_path=inspect_file,
               output_path=sbom_path,
               installer_artifacts=[exe_path],
               python_standalone_spec=PYTHON_STANDALONE_SPEC,
@@ -316,7 +325,7 @@ jobs:
               installer_sha256=exe_sha256,
               output_dir=Path("winget-manifests"),
           )
-          '@ | python -
+          '@ | python -X utf8 -
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to generate Windows installer SBOM, SHA256SUMS, or winget manifests"
           }

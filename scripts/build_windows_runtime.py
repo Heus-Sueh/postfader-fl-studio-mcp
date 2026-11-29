@@ -228,6 +228,8 @@ def render_ico_from_svg(
             os.fspath(python_exe),
             "-I",
             "-B",
+            "-X",
+            "utf8",
             "-c",
             _ICO_RENDER_SCRIPT,
             os.fspath(svg_path),
@@ -235,6 +237,8 @@ def render_ico_from_svg(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=env,
         check=False,
     )
@@ -331,16 +335,12 @@ def write_third_party_notices(
     return notices_path
 
 
-def _is_third_party_site_packages(parts_folded: tuple[str, ...]) -> bool:
-    for idx in range(len(parts_folded) - 3):
-        if (
-            parts_folded[idx] == "runtime"
-            and parts_folded[idx + 1] == "lib"
-            and parts_folded[idx + 2] == "site-packages"
-        ):
-            pkg = parts_folded[idx + 3]
-            return pkg != "fl_studio_mcp"
-    return False
+def _is_allowed_runtime_tests_dir(parts_folded: tuple[str, ...]) -> bool:
+    if len(parts_folded) < 3 or parts_folded[0] != "runtime" or parts_folded[1] != "lib":
+        return False
+    if len(parts_folded) >= 4 and parts_folded[2] == "site-packages":
+        return parts_folded[3] != "fl_studio_mcp"
+    return True
 
 
 def inspect_staging_hygiene(
@@ -401,7 +401,7 @@ def inspect_staging_hygiene(
             rel_parts_folded = tuple(part.casefold() for part in (rel_root / dirname).parts)
             if folded in always_forbidden_dirs:
                 failures.append(f"forbidden directory in staging: {(rel_root / dirname).as_posix()}")
-            elif folded == "tests" and not _is_third_party_site_packages(rel_parts_folded):
+            elif folded == "tests" and not _is_allowed_runtime_tests_dir(rel_parts_folded):
                 failures.append(f"forbidden tests directory in staging: {(rel_root / dirname).as_posix()}")
         for filename in filenames:
             file_path = Path(current_root) / filename
@@ -638,8 +638,12 @@ def safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> Path:
             target = (dest_root / Path(*posix_path.parts)).resolve()
             if target != dest_root and not target.is_relative_to(dest_root):
                 raise ValueError(f"tar member escapes destination directory: {member.name}")
+        use_data_filter = hasattr(tarfile, "data_filter")
         for member in members:
-            archive.extract(member, dest_root)
+            if use_data_filter:
+                archive.extract(member, dest_root, filter="data")
+            else:
+                archive.extract(member, dest_root)
     return dest_dir
 
 
@@ -708,13 +712,13 @@ def _run_staged_smoke_checks(staging_dir: Path) -> None:
     env = _isolated_python_env()
 
     commands: list[list[str]] = [
-        [os.fspath(python_exe), "-I", "-B", "-c", "import fl_studio_mcp.mcp_server"],
+        [os.fspath(python_exe), "-I", "-B", "-X", "utf8", "-c", "import fl_studio_mcp.mcp_server"],
         (
             [os.fspath(doctor_exe), "--help"]
             if doctor_exe.is_file()
-            else [os.fspath(python_exe), "-I", "-B", "-m", "fl_studio_mcp.diagnostics", "--help"]
+            else [os.fspath(python_exe), "-I", "-B", "-X", "utf8", "-m", "fl_studio_mcp.diagnostics", "--help"]
         ),
-        [os.fspath(python_exe), "-I", "-B", "-m", "fl_studio_mcp.gui", "--smoke-exit"],
+        [os.fspath(python_exe), "-I", "-B", "-X", "utf8", "-m", "fl_studio_mcp.gui", "--smoke-exit"],
     ]
     for command in commands:
         completed = subprocess.run(
@@ -722,6 +726,8 @@ def _run_staged_smoke_checks(staging_dir: Path) -> None:
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if completed.returncode != 0:
@@ -778,6 +784,8 @@ def build_windows_runtime(
         install_cmd = [
             os.fspath(python_exe),
             "-I",
+            "-X",
+            "utf8",
             "-m",
             "pip",
             "install",
@@ -791,18 +799,32 @@ def build_windows_runtime(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if installed.returncode != 0:
             detail = (installed.stderr or installed.stdout).strip()
             raise RuntimeError(f"staged pip install failed: {detail}")
 
-        inspect_cmd = [os.fspath(python_exe), "-I", "-m", "pip", "inspect", "--local"]
+        inspect_cmd = [
+            os.fspath(python_exe),
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-m",
+            "pip",
+            "inspect",
+            "--local",
+        ]
         inspected = subprocess.run(
             inspect_cmd,
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if inspected.returncode != 0:
