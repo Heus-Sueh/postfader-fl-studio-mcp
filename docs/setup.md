@@ -58,7 +58,11 @@ gh attestation verify PostFader-Setup-vX.Y.Z-win-x64.exe --repo synopsys0/postfa
 - **5-step First-Run Wizard:** Launches automatically after installation (or via
   `--first-run`) in `pt-BR` or `en` (auto-detected from the OS locale with a
   manual language toggle):
-  1. Locate and verify the FL Studio user-data folder (`Settings\Hardware`).
+  1. Locate and verify the FL Studio user-data folder (`Settings\Hardware`);
+     custom folders selected here are persisted in
+     `%APPDATA%\PostFader\gui-settings.json` so later Maintenance Dashboard
+     checks, bridge updates, and optional uninstall cleanup target the same
+     folder.
   2. Select an existing bidirectional virtual MIDI port (with a link to
      `loopMIDI` if none is detected).
   3. Deploy or update `device_UniversalBridge.py` with automatic backup.

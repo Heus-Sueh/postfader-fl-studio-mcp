@@ -36,6 +36,7 @@ from ..host_config import (
     platform_family,
 )
 from ..setup_wizard import DoctorCollector, MidiInventory, MidiProbe, SetupError
+from .i18n import load_saved_user_data_dir, save_user_data_dir
 
 
 try:
@@ -445,8 +446,10 @@ class GuiController:
         home: Path | None = None,
         which: Callable[[str], str | None] | None = None,
         client_runner: Any | None = None,
+        settings_path: Path | None = None,
     ) -> None:
         self.install_root = install_root
+        self.settings_path = settings_path
         self.manifest = load_install_manifest(install_root)
         if interpreter is not None:
             self.interpreter = interpreter
@@ -492,9 +495,10 @@ class GuiController:
     def _running_fl_pids(self) -> tuple[int, ...]:
         return self.running_fl_pids()
 
-    def _infer_registered_midi_port(
+    def _infer_registered_env_value(
         self,
         targets: Sequence[client_registry.ClientTarget],
+        env_key: str,
     ) -> str | None:
         for target in targets:
             if not target.is_json_managed or target.config_path is None:
@@ -512,10 +516,34 @@ class GuiController:
                 continue
             env = entry.get("env")
             if isinstance(env, Mapping):
-                port = env.get(FL_BRIDGE_MIDI_PORT_ENV)
-                if isinstance(port, str) and port.strip():
-                    return port.strip()
+                value = env.get(env_key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
         return None
+
+    def _infer_registered_midi_port(
+        self,
+        targets: Sequence[client_registry.ClientTarget],
+    ) -> str | None:
+        return self._infer_registered_env_value(targets, FL_BRIDGE_MIDI_PORT_ENV)
+
+    def _infer_registered_user_data_dir(
+        self,
+        targets: Sequence[client_registry.ClientTarget],
+    ) -> Path | None:
+        raw = self._infer_registered_env_value(targets, FL_STUDIO_USER_DATA_ENV)
+        if raw is None:
+            return None
+        candidate = Path(raw)
+        return candidate if candidate.is_absolute() else None
+
+    def _persist_user_data_dir(self, user_data_dir: Path) -> None:
+        if self.settings_path is None:
+            return
+        try:
+            save_user_data_dir(self.settings_path, Path(user_data_dir))
+        except (OSError, ValueError):
+            pass
 
     def build_facts(
         self,
@@ -589,14 +617,30 @@ class GuiController:
     ) -> DashboardSnapshot:
         """Collect current FL Studio, bridge, MIDI, and MCP client status."""
 
-        resolved_user_data = (
-            Path(user_data_dir)
-            if user_data_dir is not None
-            else fl_studio_user_data_selection(
-                platform_name=self.platform_name,
-                home=self.home,
-            ).path
-        )
+        targets = self._discover_clients()
+        if user_data_dir is not None:
+            resolved_user_data = Path(user_data_dir)
+        else:
+            env_user_data = os.environ.get(FL_STUDIO_USER_DATA_ENV, "").strip()
+            saved_user_data = (
+                load_saved_user_data_dir(self.settings_path)
+                if not env_user_data and self.settings_path is not None
+                else None
+            )
+            inferred_user_data = (
+                self._infer_registered_user_data_dir(targets)
+                if not env_user_data and saved_user_data is None
+                else None
+            )
+            if saved_user_data is not None:
+                resolved_user_data = saved_user_data
+            elif inferred_user_data is not None:
+                resolved_user_data = inferred_user_data
+            else:
+                resolved_user_data = fl_studio_user_data_selection(
+                    platform_name=self.platform_name,
+                    home=self.home,
+                ).path
         bridge_target = bridge_install.target_path(os.fspath(resolved_user_data))
         try:
             bridge_plan = self.plan_bridge(resolved_user_data)
@@ -614,7 +658,6 @@ class GuiController:
         except SetupError:
             midi_choices = ()
 
-        targets = self._discover_clients()
         facts = self._build_dashboard_facts(
             user_data_dir=resolved_user_data,
             midi_port=midi_port,
@@ -671,7 +714,9 @@ class GuiController:
                 "once so it creates the folder, then retry."
                 % bridge_install.hardware_dir(os.fspath(user_data_dir))
             )
-        return dict(bridge_install.deploy(os.fspath(user_data_dir)))
+        outcome = dict(bridge_install.deploy(os.fspath(user_data_dir)))
+        self._persist_user_data_dir(user_data_dir)
+        return outcome
 
     def plan_clients(
         self,
@@ -725,6 +770,11 @@ class GuiController:
                     runner=self.client_runner,
                 )
             )
+        if any(
+            item.status in ("created", "added", "updated", "current")
+            for item in results
+        ):
+            self._persist_user_data_dir(user_data_dir)
         return tuple(results)
 
     def unregister_client(self, client_id: str) -> ClientMutationResult:

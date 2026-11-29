@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from .controller import DashboardSnapshot, GuiController
-from .i18n import Language, load_language_preference
+from .i18n import (
+    Language,
+    load_language_preference,
+)
+from .i18n import (
+    default_settings_path as _default_settings_path,
+)
 from .theme import DARK_STYLESHEET
 
 
@@ -121,13 +127,7 @@ def resolve_install_root() -> Path | None:
 def default_settings_path() -> Path:
     """Return the per-user location for ``gui-settings.json``."""
 
-    if os.name == "nt":
-        appdata = os.environ.get("APPDATA", "").strip()
-        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
-        return base / "PostFader" / "gui-settings.json"
-    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg_config) if xdg_config else (Path.home() / ".config")
-    return base / "postfader" / "gui-settings.json"
+    return _default_settings_path()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -155,7 +155,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.lang in ("pt-BR", "en")
         else load_language_preference(settings_path)
     )
-    controller = GuiController(install_root=install_root)
+    controller = GuiController(
+        install_root=install_root,
+        settings_path=settings_path,
+    )
 
     existing_app = QApplication.instance()
     argv0 = sys.argv[0] if sys.argv and sys.argv[0] else "postfader-gui"

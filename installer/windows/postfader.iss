@@ -174,7 +174,7 @@ begin
   if DoClients then
     Args := Args + ' --unregister-clients --manual-notice-file "' + NoticeFile + '"';
   if DoBridge then
-    Args := Args + ' --remove-bridge';
+    Args := Args + ' --remove-bridge --settings-file "' + ExpandConstant('{userappdata}\PostFader\gui-settings.json') + '"';
 
   if not Exec(PythonExe, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Log('Failed to run fl_studio_mcp.gui.cleanup during uninstall.')

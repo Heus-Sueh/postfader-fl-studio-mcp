@@ -7,6 +7,7 @@ import json
 import locale
 import os
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal
 
@@ -405,47 +406,46 @@ def detect_default_language(locale_name: str | None = None) -> Language:
     return "en"
 
 
-def load_language_preference(
-    settings_path: Path,
-    *,
-    fallback_locale: str | None = None,
-) -> Language:
-    """Load persisted GUI language or fall back to detected default language."""
+def default_settings_path() -> Path:
+    """Return the per-user location for ``gui-settings.json``."""
 
-    if settings_path.is_symlink() or not settings_path.is_file():
-        return detect_default_language(fallback_locale)
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return base / "PostFader" / "gui-settings.json"
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_config) if xdg_config else (Path.home() / ".config")
+    return base / "postfader" / "gui-settings.json"
+
+
+def _read_gui_settings(settings_path: Path) -> dict[str, object] | None:
     try:
+        if settings_path.is_symlink() or settings_path.parent.is_symlink():
+            return None
+        if not settings_path.is_file():
+            return None
         raw = settings_path.read_text(encoding="utf-8")
         parsed = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return detect_default_language(fallback_locale)
-    if isinstance(parsed, dict):
-        selected = parsed.get("language")
-        if selected == "pt-BR":
-            return "pt-BR"
-        if selected == "en":
-            return "en"
-    return detect_default_language(fallback_locale)
+        return None
+    return dict(parsed) if isinstance(parsed, dict) else None
 
 
-def save_language_preference(settings_path: Path, language: Language) -> None:
-    """Atomically persist the selected GUI language in ``gui-settings.json``."""
+def _update_gui_settings(
+    settings_path: Path, updates: Mapping[str, object]
+) -> None:
+    """Atomically merge ``updates`` into ``gui-settings.json``."""
 
-    if language not in SUPPORTED_LANGUAGES:
-        raise ValueError(f"unsupported language: {language!r}")
     if settings_path.is_symlink() or settings_path.parent.is_symlink():
         raise OSError("refusing to write settings to a symlinked path")
 
     payload: dict[str, object] = {}
     if os.path.lexists(settings_path) and settings_path.is_file():
-        try:
-            existing = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            existing = None
-        if isinstance(existing, dict):
-            payload = dict(existing)
+        existing = _read_gui_settings(settings_path)
+        if existing is not None:
+            payload = existing
 
-    payload["language"] = language
+    payload.update(updates)
     rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
     settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -471,6 +471,55 @@ def save_language_preference(settings_path: Path, language: Language) -> None:
             except OSError:
                 pass
         raise
+
+
+def load_language_preference(
+    settings_path: Path,
+    *,
+    fallback_locale: str | None = None,
+) -> Language:
+    """Load persisted GUI language or fall back to detected default language."""
+
+    parsed = _read_gui_settings(settings_path)
+    if parsed is not None:
+        selected = parsed.get("language")
+        if selected == "pt-BR":
+            return "pt-BR"
+        if selected == "en":
+            return "en"
+    return detect_default_language(fallback_locale)
+
+
+def save_language_preference(settings_path: Path, language: Language) -> None:
+    """Atomically persist the selected GUI language in ``gui-settings.json``."""
+
+    if language not in SUPPORTED_LANGUAGES:
+        raise ValueError(f"unsupported language: {language!r}")
+    _update_gui_settings(settings_path, {"language": language})
+
+
+def load_saved_user_data_dir(settings_path: Path) -> Path | None:
+    """Load a persisted custom FL Studio user-data folder if valid and absolute."""
+
+    parsed = _read_gui_settings(settings_path)
+    if parsed is None:
+        return None
+    raw = parsed.get("user_data_dir")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    candidate = Path(raw.strip())
+    if not candidate.is_absolute():
+        return None
+    return candidate
+
+
+def save_user_data_dir(settings_path: Path, user_data_dir: Path) -> None:
+    """Atomically persist a selected absolute FL Studio user-data folder."""
+
+    raw = os.fspath(user_data_dir).strip()
+    if not raw or not Path(raw).is_absolute():
+        raise ValueError(f"user_data_dir must be an absolute path: {raw!r}")
+    _update_gui_settings(settings_path, {"user_data_dir": raw})
 
 
 def tr(key: str, language: Language, **params: object) -> str:

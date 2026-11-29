@@ -518,6 +518,8 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
         self.assertIn("--manual-notice-file", code_text)
         self.assertIn("LoadStringFromFile", code_text)
         self.assertIn("--remove-bridge", code_text)
+        self.assertIn("--settings-file", code_text)
+        self.assertIn(r"{userappdata}\PostFader\gui-settings.json", code_text)
 
     def test_windows_installer_workflow_is_isolated_from_release_yml(self) -> None:
         wf_rel = Path(".github/workflows/windows-installer.yml")

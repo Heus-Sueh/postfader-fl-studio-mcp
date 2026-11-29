@@ -941,6 +941,148 @@ class GuiCleanupTests(unittest.TestCase):
                 self.assertEqual(rc_sym, 1)
                 self.assertEqual(symlink_target.read_text(encoding="utf-8"), "keep-me\n")
 
+    def test_custom_user_data_dir_persists_across_controller_and_cleanup(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from fl_studio_mcp import bridge_install
+        from fl_studio_mcp.gui import cleanup
+        from fl_studio_mcp.gui.controller import GuiController
+        from fl_studio_mcp.gui.i18n import (
+            load_language_preference,
+            load_saved_user_data_dir,
+            save_language_preference,
+            save_user_data_dir,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="postfader-custom-userdata-") as raw:
+            root = Path(raw)
+            fake_home = root / "home"
+            appdata = root / "appdata"
+            localappdata = root / "localappdata"
+            (appdata / "Claude").mkdir(parents=True)
+            custom_fl = root / "custom-drive" / "FL Studio"
+            (custom_fl / "Settings" / "Hardware").mkdir(parents=True)
+            default_fl = fake_home / "Documents" / "Image-Line" / "FL Studio"
+            (default_fl / "Settings" / "Hardware").mkdir(parents=True)
+            settings_file = appdata / "PostFader" / "gui-settings.json"
+
+            # 1. Settings persistence preserves language and rejects relative paths
+            save_language_preference(settings_file, "pt-BR")
+            with self.assertRaises(ValueError):
+                save_user_data_dir(settings_file, Path("relative/FL Studio"))
+            save_user_data_dir(settings_file, custom_fl)
+            self.assertEqual(load_saved_user_data_dir(settings_file), custom_fl)
+            self.assertEqual(load_language_preference(settings_file), "pt-BR")
+
+            # 2. Controller deploy_bridge persists custom user_data_dir and inspect_dashboard uses it
+            settings_file2 = appdata / "PostFader" / "gui-settings-2.json"
+            controller = GuiController(
+                install_root=root,
+                interpreter=Path(sys.executable),
+                midi_probe=lambda: {"in": ["LoopMIDI"], "out": ["LoopMIDI"]},
+                running_fl_probe=lambda: (),
+                platform_name="win32",
+                appdata=appdata,
+                localappdata=localappdata,
+                home=fake_home,
+                which=lambda _cmd: None,
+                settings_path=settings_file2,
+            )
+            with mock.patch.dict(os.environ, {"FL_STUDIO_USER_DATA_DIR": ""}, clear=False):
+                controller.deploy_bridge(custom_fl)
+                self.assertEqual(load_saved_user_data_dir(settings_file2), custom_fl)
+                controller.apply_clients(
+                    ["claude_desktop_standard"],
+                    user_data_dir=custom_fl,
+                    midi_port="LoopMIDI",
+                )
+                snapshot = controller.inspect_dashboard()
+                self.assertEqual(snapshot.user_data_dir, custom_fl)
+                self.assertEqual(snapshot.bridge_status, "current")
+                self.assertTrue(snapshot.is_configured)
+
+            # 3. cleanup.main with --settings-file removes bridge from custom_fl (not default_fl)
+            default_bridge = bridge_install.target_path(os.fspath(default_fl))
+            default_bridge.parent.mkdir(parents=True, exist_ok=True)
+            default_bridge.write_text("# default untouched\n", encoding="utf-8")
+            custom_bridge = bridge_install.target_path(os.fspath(custom_fl))
+            self.assertTrue(custom_bridge.is_file())
+
+            stdout_buf = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FL_STUDIO_USER_DATA_DIR": "",
+                        "APPDATA": os.fspath(appdata),
+                        "LOCALAPPDATA": os.fspath(localappdata),
+                        "HOME": os.fspath(fake_home),
+                        "USERPROFILE": os.fspath(fake_home),
+                    },
+                    clear=False,
+                ),
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch("shutil.which", return_value=None),
+                redirect_stdout(stdout_buf),
+            ):
+                rc = cleanup.main(
+                    [
+                        "--unregister-clients",
+                        "--remove-bridge",
+                        "--settings-file",
+                        os.fspath(settings_file2),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(payload["bridge"]["status"], "removed")
+            self.assertEqual(Path(payload["bridge"]["target"]), custom_bridge)
+            self.assertFalse(custom_bridge.exists())
+            self.assertTrue(default_bridge.is_file())
+
+            # 4. Fallback: when settings file lacks user_data_dir, cleanup infers it from
+            #    registered Claude config BEFORE unregistering clients
+            bridge_install.deploy(os.fspath(custom_fl))
+            controller.apply_clients(
+                ["claude_desktop_standard"],
+                user_data_dir=custom_fl,
+                midi_port="LoopMIDI",
+            )
+            empty_settings = appdata / "PostFader" / "missing-settings.json"
+            stdout_buf2 = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FL_STUDIO_USER_DATA_DIR": "",
+                        "APPDATA": os.fspath(appdata),
+                        "LOCALAPPDATA": os.fspath(localappdata),
+                        "HOME": os.fspath(fake_home),
+                        "USERPROFILE": os.fspath(fake_home),
+                    },
+                    clear=False,
+                ),
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch("shutil.which", return_value=None),
+                redirect_stdout(stdout_buf2),
+            ):
+                rc2 = cleanup.main(
+                    [
+                        "--unregister-clients",
+                        "--remove-bridge",
+                        "--settings-file",
+                        os.fspath(empty_settings),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            payload2 = json.loads(stdout_buf2.getvalue())
+            self.assertEqual(payload2["bridge"]["status"], "removed")
+            self.assertEqual(Path(payload2["bridge"]["target"]), custom_bridge)
+            self.assertFalse(custom_bridge.exists())
+            self.assertIn("claude_desktop_standard", payload2["clients"]["removed"])
+
 
 class GuiPackagingAndEntryTests(unittest.TestCase):
     def test_gui_app_main_reports_missing_pyside6_cleanly(self) -> None:

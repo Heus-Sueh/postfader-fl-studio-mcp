@@ -15,10 +15,17 @@ from ..bridge_install import BRIDGE_FILENAME, CONTROLLER_DIR_NAME, target_path
 from ..client_registry import (
     ClientTarget,
     _atomic_write_text,
+    _is_postfader_entry,
+    _load_json_object,
     discover_windows_clients,
     unregister_json_client,
 )
-from ..host_config import HostConfigurationError, fl_studio_user_data_dir
+from ..host_config import (
+    FL_STUDIO_USER_DATA_ENV,
+    HostConfigurationError,
+    fl_studio_user_data_dir,
+)
+from .i18n import default_settings_path, load_saved_user_data_dir
 
 
 def _manual_client_entry(target: ClientTarget) -> dict[str, object]:
@@ -122,17 +129,78 @@ def _create_bridge_backup(target: Path) -> Path:
     return backup_path
 
 
-def remove_bridge(*, user_data_dir: Path | None = None) -> dict[str, object]:
-    """Back up and remove ``device_UniversalBridge.py`` if present."""
+def _infer_registered_user_data_dir(
+    targets: Sequence[ClientTarget],
+) -> Path | None:
+    for target in targets:
+        if not target.is_json_managed or target.config_path is None:
+            continue
+        data, error = _load_json_object(target.config_path)
+        if error is not None or data is None:
+            continue
+        servers = data.get("mcpServers")
+        if not isinstance(servers, Mapping):
+            continue
+        entry = servers.get("fl-studio")
+        if not _is_postfader_entry(entry) or not isinstance(entry, Mapping):
+            continue
+        env = entry.get("env")
+        if isinstance(env, Mapping):
+            raw = env.get(FL_STUDIO_USER_DATA_ENV)
+            if isinstance(raw, str) and raw.strip():
+                candidate = Path(raw.strip())
+                if candidate.is_absolute():
+                    return candidate
+    return None
+
+
+def resolve_cleanup_user_data_dir(
+    *,
+    user_data_dir: Path | None = None,
+    settings_path: Path | None = None,
+    appdata: Path | None = None,
+    localappdata: Path | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Resolve FL Studio user-data folder for cleanup with saved-custom support."""
 
     if user_data_dir is not None:
         raw_dir = os.fspath(user_data_dir)
         if not raw_dir.strip():
             raise HostConfigurationError("user_data_dir must not be empty")
-        override: str | None = raw_dir
-    else:
-        override = None
-    target = target_path(override)
+        return fl_studio_user_data_dir(raw_dir)
+    if os.environ.get(FL_STUDIO_USER_DATA_ENV, "").strip():
+        return fl_studio_user_data_dir(None)
+    effective_settings = (
+        settings_path if settings_path is not None else default_settings_path()
+    )
+    saved = load_saved_user_data_dir(effective_settings)
+    if saved is not None:
+        return fl_studio_user_data_dir(os.fspath(saved))
+    inferred = _infer_registered_user_data_dir(
+        discover_windows_clients(
+            appdata=appdata,
+            localappdata=localappdata,
+            home=home,
+        )
+    )
+    if inferred is not None:
+        return fl_studio_user_data_dir(os.fspath(inferred))
+    return fl_studio_user_data_dir(None)
+
+
+def remove_bridge(
+    *,
+    user_data_dir: Path | None = None,
+    settings_path: Path | None = None,
+) -> dict[str, object]:
+    """Back up and remove ``device_UniversalBridge.py`` if present."""
+
+    resolved_root = resolve_cleanup_user_data_dir(
+        user_data_dir=user_data_dir,
+        settings_path=settings_path,
+    )
+    target = target_path(os.fspath(resolved_root))
 
     expected_tail = ("Settings", "Hardware", CONTROLLER_DIR_NAME, BRIDGE_FILENAME)
     if target.parts[-4:] != expected_tail:
@@ -215,6 +283,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="FL Studio user-data folder override",
+    )
+    parser.add_argument(
+        "--settings-file",
+        default=None,
+        metavar="PATH",
+        help="Path to gui-settings.json for persisted custom user_data_dir lookup",
     )
     parser.add_argument(
         "--manual-notice-file",
@@ -301,10 +375,21 @@ def main(argv: list[str] | None = None) -> int:
     summary: dict[str, object] = {}
     try:
         resolved_dir: Path | None = None
+        settings_file: Path | None = None
+        if args.settings_file is not None:
+            if not args.settings_file.strip():
+                raise HostConfigurationError("--settings-file must not be empty")
+            settings_file = Path(args.settings_file)
         if args.remove_bridge:
             if args.user_data_dir is not None and not args.user_data_dir.strip():
                 raise HostConfigurationError("--user-data-dir must not be empty")
-            resolved_dir = fl_studio_user_data_dir(args.user_data_dir)
+            explicit_dir = (
+                Path(args.user_data_dir) if args.user_data_dir is not None else None
+            )
+            resolved_dir = resolve_cleanup_user_data_dir(
+                user_data_dir=explicit_dir,
+                settings_path=settings_file,
+            )
         elif args.user_data_dir is not None:
             if not args.user_data_dir.strip():
                 raise HostConfigurationError("--user-data-dir must not be empty")
