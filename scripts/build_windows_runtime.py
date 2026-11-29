@@ -227,6 +227,7 @@ def render_ico_from_svg(
         [
             os.fspath(python_exe),
             "-I",
+            "-B",
             "-c",
             _ICO_RENDER_SCRIPT,
             os.fspath(svg_path),
@@ -357,6 +358,7 @@ def inspect_staging_hygiene(
         "install-manifest.json",
         "assets/postfader.ico",
         "runtime/python.exe",
+        "runtime/pythonw.exe",
         "licenses/LICENSE",
         "licenses/NOTICE",
         "licenses/THIRD-PARTY-NOTICES.txt",
@@ -421,7 +423,7 @@ def inspect_staging_hygiene(
             continue
         rel_name = target.relative_to(staging_dir).as_posix()
         for forbidden in cleaned_forbidden:
-            if forbidden in text:
+            if forbidden in text or forbidden.replace("\\", "\\\\") in text:
                 failures.append(f"forbidden host substring leaked in {rel_name}: {forbidden}")
         for label, pattern in _HOST_LEAK_PATTERNS:
             if pattern.search(text):
@@ -548,8 +550,8 @@ def render_winget_manifests(
     """Render winget 1.6.0 version, defaultLocale, and installer YAML manifests."""
 
     cleaned_version = version.strip()
-    if not cleaned_version:
-        raise ValueError("winget version must be non-empty")
+    if not cleaned_version or any(ch.isspace() for ch in cleaned_version):
+        raise ValueError(f"winget version must be non-empty without whitespace: {version!r}")
     cleaned_repo = _validate_repo_slug(release_repository)
     cleaned_url = installer_url.strip()
     if not cleaned_url.startswith("https://") or any(ch.isspace() for ch in cleaned_url):
@@ -706,13 +708,13 @@ def _run_staged_smoke_checks(staging_dir: Path) -> None:
     env = _isolated_python_env()
 
     commands: list[list[str]] = [
-        [os.fspath(python_exe), "-I", "-c", "import fl_studio_mcp.mcp_server"],
+        [os.fspath(python_exe), "-I", "-B", "-c", "import fl_studio_mcp.mcp_server"],
         (
             [os.fspath(doctor_exe), "--help"]
             if doctor_exe.is_file()
-            else [os.fspath(python_exe), "-I", "-m", "fl_studio_mcp.diagnostics", "--help"]
+            else [os.fspath(python_exe), "-I", "-B", "-m", "fl_studio_mcp.diagnostics", "--help"]
         ),
-        [os.fspath(python_exe), "-I", "-m", "fl_studio_mcp.gui", "--smoke-exit"],
+        [os.fspath(python_exe), "-I", "-B", "-m", "fl_studio_mcp.gui", "--smoke-exit"],
     ]
     for command in commands:
         completed = subprocess.run(
@@ -782,7 +784,7 @@ def build_windows_runtime(
             "--no-cache-dir",
             "--no-compile",
             "--no-warn-script-location",
-            f"{os.fspath(wheel_path)}[gui]",
+            f"postfader-fl-studio-mcp[gui] @ {wheel_path.resolve().as_uri()}",
         ]
         installed = subprocess.run(
             install_cmd,

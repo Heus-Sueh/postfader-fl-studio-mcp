@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .controller import GuiController
+from .controller import DashboardSnapshot, GuiController
 from .i18n import Language, load_language_preference
 from .theme import DARK_STYLESHEET
 
@@ -28,7 +28,9 @@ class _WindowCoordinator:
         self.settings_path = settings_path
         self.active_window: Any | None = None
 
-    def show_wizard(self) -> Any:
+    def show_wizard(
+        self, *, initial_snapshot: DashboardSnapshot | None = None
+    ) -> Any:
         from .wizard import SetupWizardWindow
 
         previous = self.active_window
@@ -36,6 +38,7 @@ class _WindowCoordinator:
             controller=self.controller,
             language=self.language,
             settings_path=self.settings_path,
+            initial_snapshot=initial_snapshot,
         )
         setup_signal = getattr(wizard, "setup_completed", None)
         if setup_signal is not None and hasattr(setup_signal, "connect"):
@@ -49,7 +52,9 @@ class _WindowCoordinator:
             previous.close()
         return wizard
 
-    def show_dashboard(self) -> Any:
+    def show_dashboard(
+        self, *, initial_snapshot: DashboardSnapshot | None = None
+    ) -> Any:
         from .dashboard import DashboardWindow
 
         previous = self.active_window
@@ -57,6 +62,7 @@ class _WindowCoordinator:
             controller=self.controller,
             language=self.language,
             settings_path=self.settings_path,
+            initial_snapshot=initial_snapshot,
         )
         reconfig_signal = getattr(dashboard, "reconfigure_requested", None)
         if reconfig_signal is not None and hasattr(reconfig_signal, "connect"):
@@ -176,9 +182,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         snapshot = controller.inspect_dashboard()
         if not snapshot.is_configured:
-            coordinator.show_wizard()
+            coordinator.show_wizard(initial_snapshot=snapshot)
         else:
-            coordinator.show_dashboard()
+            coordinator.show_dashboard(initial_snapshot=snapshot)
 
     if args.smoke_exit:
         QTimer.singleShot(50, qt_app.quit)

@@ -606,6 +606,101 @@ class GuiSmokeTests(unittest.TestCase):
                     coordinator.active_window.close()
                     qt_app.processEvents()
 
+    def test_dashboard_doctor_guard_and_clients_dialog_mutating_lock(self) -> None:
+        from fl_studio_mcp.gui._ui_helpers import wait_for_live_workers
+        from fl_studio_mcp.gui.dashboard import DashboardWindow
+        from fl_studio_mcp.gui.wizard import SetupWizardWindow
+
+        qt_app = _ensure_qt_app()
+        with tempfile.TemporaryDirectory(prefix="postfader-smoke-locks-") as raw:
+            root = Path(raw)
+            doctor_started = threading.Event()
+            doctor_release = threading.Event()
+            doctor_calls = 0
+
+            def _slow_doctor(**_kwargs: object) -> dict[str, object]:
+                nonlocal doctor_calls
+                doctor_calls += 1
+                doctor_started.set()
+                doctor_release.wait(timeout=5.0)
+                return {"overall": "pass", "live": {"status": "connected", "bridge_mode": "read_only", "verified_writes_enabled": False, "read_only_bridge": True}, "failures": []}
+
+            controller, user_data = _make_hermetic_controller(
+                root, doctor_collector=_slow_doctor
+            )
+            controller.deploy_bridge(user_data)
+            snap = controller.inspect_dashboard(user_data_dir=user_data)
+            with mock.patch.object(
+                controller,
+                "inspect_dashboard",
+                side_effect=AssertionError("initial_snapshot should skip startup inspect"),
+            ):
+                wiz = SetupWizardWindow(
+                    controller=controller,
+                    language="en",
+                    settings_path=root / "gui-settings.json",
+                    initial_snapshot=snap,
+                )
+                wiz.close()
+                qt_app.processEvents()
+                dashboard = DashboardWindow(
+                    controller=controller,
+                    language="en",
+                    settings_path=root / "gui-settings.json",
+                    initial_snapshot=snap,
+                )
+
+            try:
+                dashboard.show()
+                qt_app.processEvents()
+                dashboard._doctor_error = "stale error"
+                dashboard._run_doctor()
+                self.assertTrue(doctor_started.wait(timeout=2.0))
+                self.assertFalse(dashboard.run_doctor_button.isEnabled())
+                self.assertFalse(dashboard.export_diagnostics_button.isEnabled())
+                self.assertIsNone(dashboard._doctor_error)
+                # Concurrent calls must be ignored
+                dashboard._run_doctor()
+                dashboard._export_diagnostics()
+                doctor_release.set()
+                _wait_for_workers(dashboard, qt_app)
+                self.assertEqual(doctor_calls, 1)
+                self.assertTrue(dashboard.run_doctor_button.isEnabled())
+                self.assertTrue(dashboard.export_diagnostics_button.isEnabled())
+
+                # ClientsManagerDialog disables combo and buttons during mutation
+                mutate_started = threading.Event()
+                mutate_release = threading.Event()
+                real_apply = controller.apply_clients
+
+                def _slow_apply(*args: object, **kwargs: object):
+                    mutate_started.set()
+                    mutate_release.wait(timeout=5.0)
+                    return real_apply(*args, **kwargs)  # type: ignore[arg-type]
+
+                controller.apply_clients = _slow_apply  # type: ignore[method-assign]
+                dialog = dashboard.build_clients_dialog()
+                try:
+                    dialog.show()
+                    qt_app.processEvents()
+                    dialog._connect_or_update("claude_desktop_standard")
+                    self.assertTrue(mutate_started.wait(timeout=2.0))
+                    self.assertTrue(dialog._mutating)
+                    self.assertFalse(dialog.midi_combo.isEnabled())
+                    mutate_release.set()
+                    _wait_for_workers(dialog, qt_app)
+                    self.assertFalse(dialog._mutating)
+                    self.assertTrue(dialog.midi_combo.isEnabled())
+                finally:
+                    mutate_release.set()
+                    dialog.close()
+                    qt_app.processEvents()
+            finally:
+                doctor_release.set()
+                dashboard.close()
+                wait_for_live_workers(timeout_ms=5000)
+                qt_app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

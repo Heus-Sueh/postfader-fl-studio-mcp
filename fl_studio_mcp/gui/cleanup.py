@@ -7,16 +7,18 @@ import json
 import os
 import shutil
 import sys
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 
 from ..bridge_install import BRIDGE_FILENAME, CONTROLLER_DIR_NAME, target_path
 from ..client_registry import (
     ClientTarget,
+    _atomic_write_text,
     discover_windows_clients,
     unregister_json_client,
 )
-from ..host_config import HostConfigurationError
+from ..host_config import HostConfigurationError, fl_studio_user_data_dir
 
 
 def _manual_client_entry(target: ClientTarget) -> dict[str, object]:
@@ -27,7 +29,7 @@ def _manual_client_entry(target: ClientTarget) -> dict[str, object]:
             "entry from ~/.codex/config.toml)."
         )
     else:
-        command = "claude mcp remove fl-studio"
+        command = "claude mcp remove --scope user fl-studio"
         instructions = (
             "Run 'claude mcp remove --scope user fl-studio' "
             "(or 'claude mcp remove fl-studio')."
@@ -123,7 +125,13 @@ def _create_bridge_backup(target: Path) -> Path:
 def remove_bridge(*, user_data_dir: Path | None = None) -> dict[str, object]:
     """Back up and remove ``device_UniversalBridge.py`` if present."""
 
-    override = os.fspath(user_data_dir) if user_data_dir is not None else None
+    if user_data_dir is not None:
+        raw_dir = os.fspath(user_data_dir)
+        if not raw_dir.strip():
+            raise HostConfigurationError("user_data_dir must not be empty")
+        override: str | None = raw_dir
+    else:
+        override = None
     target = target_path(override)
 
     expected_tail = ("Settings", "Hardware", CONTROLLER_DIR_NAME, BRIDGE_FILENAME)
@@ -209,12 +217,37 @@ def _build_parser() -> argparse.ArgumentParser:
         help="FL Studio user-data folder override",
     )
     parser.add_argument(
+        "--manual-notice-file",
+        default=None,
+        metavar="PATH",
+        help="Write manual removal instructions for detected CLI clients to PATH",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
         help="Emit a machine-readable JSON summary on stdout",
     )
     return parser
+
+
+def _write_manual_notice(
+    notice_path: Path, manual_clients: Sequence[Mapping[str, object]]
+) -> None:
+    if notice_path.is_symlink() or notice_path.parent.is_symlink():
+        raise OSError("refusing to write manual notice to a symlinked path")
+    if os.path.lexists(notice_path) and not notice_path.is_file():
+        raise OSError("manual notice path exists but is not a regular file")
+    lines = [
+        "PostFader does not automatically edit CLI-managed AI client configs.",
+        "Run these commands manually to remove the 'fl-studio' MCP server:",
+        "",
+    ]
+    for item in manual_clients:
+        display_name = item.get("display_name") or item.get("client_id") or "CLI client"
+        command = item.get("command") or ""
+        lines.append(f"- {display_name}: {command}")
+    _atomic_write_text(notice_path, "\n".join(lines) + "\n")
 
 
 def _print_text_summary(summary: dict[str, object]) -> None:
@@ -267,12 +300,32 @@ def main(argv: list[str] | None = None) -> int:
 
     summary: dict[str, object] = {}
     try:
-        if args.unregister_clients:
-            summary["clients"] = cleanup_clients()
+        resolved_dir: Path | None = None
         if args.remove_bridge:
-            resolved_dir = (
-                Path(args.user_data_dir) if args.user_data_dir is not None else None
-            )
+            if args.user_data_dir is not None and not args.user_data_dir.strip():
+                raise HostConfigurationError("--user-data-dir must not be empty")
+            resolved_dir = fl_studio_user_data_dir(args.user_data_dir)
+        elif args.user_data_dir is not None:
+            if not args.user_data_dir.strip():
+                raise HostConfigurationError("--user-data-dir must not be empty")
+            fl_studio_user_data_dir(args.user_data_dir)
+
+        notice_path: Path | None = None
+        if args.manual_notice_file is not None:
+            if not args.manual_notice_file.strip():
+                raise HostConfigurationError("--manual-notice-file must not be empty")
+            notice_path = Path(args.manual_notice_file)
+            if notice_path.is_symlink() or notice_path.parent.is_symlink():
+                raise OSError("refusing to write manual notice to a symlinked path")
+
+        if args.unregister_clients:
+            clients_summary = cleanup_clients()
+            summary["clients"] = clients_summary
+            if notice_path is not None:
+                manual = clients_summary.get("manual_clients")
+                if isinstance(manual, list) and manual:
+                    _write_manual_notice(notice_path, manual)
+        if args.remove_bridge:
             summary["bridge"] = remove_bridge(user_data_dir=resolved_dir)
     except (HostConfigurationError, OSError) as exc:
         if args.as_json:

@@ -1115,11 +1115,16 @@ class _MidiTransport:
 # ---------------------------------------------------------------------------
 
 
+_UNSET_MIDI_PORT = object()
+
+
 class BridgeClient:
     """Serialised access to the bridge; picks whichever transport is live."""
 
     def __init__(self, host=HOST, port=PORT, timeout=TIMEOUT,
-                 mailbox=None, midi_port=MIDI_PORT):
+                 mailbox=None, midi_port=_UNSET_MIDI_PORT):
+        if midi_port is _UNSET_MIDI_PORT:
+            midi_port = MIDI_PORT
         self.timeout = timeout
         roots = [mailbox] if mailbox else MAILBOX_CANDIDATES
         self._transports = [

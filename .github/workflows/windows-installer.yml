@@ -296,7 +296,8 @@ jobs:
           for artifact in sorted((exe_path, sbom_path), key=lambda p: p.name):
               digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
               lines.append(f"{digest}  {artifact.name}")
-          sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          with sums_path.open("w", encoding="utf-8", newline="\n") as handle:
+              handle.write("\n".join(lines) + "\n")
           print(sums_path.read_text(encoding="utf-8"), end="")
 
           exe_sha256 = hashlib.sha256(exe_path.read_bytes()).hexdigest()

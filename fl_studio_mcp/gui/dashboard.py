@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
 
 from ..client_config import configuration_facts, render_codex_add_command
 from ..client_registry import ClientMutationResult, ClientRegistrationPlan
-from ..host_config import midi_port_query
 from ._ui_helpers import (
     CLIENT_STATE_PILL,
     detach_tracked_workers,
@@ -50,12 +49,7 @@ from .workers import TaskWorker
 
 
 def _preferred_midi_port(controller: GuiController, snapshot: DashboardSnapshot) -> str:
-    env_port = midi_port_query(platform_name=controller.platform_name)
-    if env_port and (not snapshot.midi_choices or env_port in snapshot.midi_choices):
-        return env_port
-    if snapshot.midi_choices:
-        return snapshot.midi_choices[0]
-    return env_port or ""
+    return controller.preferred_midi_port(snapshot)
 
 
 def _powershell_single_quote(value: str) -> str:
@@ -79,6 +73,7 @@ class ClientsManagerDialog(QDialog):
         self._language: Language = language
         self._workers: set[TaskWorker] = set()
         self._closing = False
+        self._mutating = False
         self._plans: tuple[ClientRegistrationPlan, ...] = snapshot.clients
         self._status_text = ""
 
@@ -98,6 +93,7 @@ class ClientsManagerDialog(QDialog):
         *,
         on_success: Callable[[Any], None],
         on_error: Callable[[str], None],
+        on_finished: Callable[[], None] | None = None,
     ) -> TaskWorker:
         return start_tracked_worker(
             self,
@@ -106,6 +102,7 @@ class ClientsManagerDialog(QDialog):
             fn,
             on_success=on_success,
             on_error=on_error,
+            on_finished=on_finished,
         )
 
     def _build_ui(self) -> None:
@@ -264,6 +261,7 @@ class ClientsManagerDialog(QDialog):
 
     def _render_client_rows(self) -> None:
         lang = self._language
+        self.midi_combo.setEnabled(not self._mutating)
         while self.rows_layout.count():
             item = self.rows_layout.takeAt(0)
             widget = item.widget() if item is not None else None
@@ -311,7 +309,7 @@ class ClientsManagerDialog(QDialog):
                     tr("dashboard.clients_dialog.connect", lang), card
                 )
                 connect_btn.setProperty("primary", "true")
-                connect_btn.setEnabled(bool(port))
+                connect_btn.setEnabled(bool(port) and not self._mutating)
                 connect_btn.clicked.connect(
                     lambda _c=False, cid=client_id: self._connect_or_update(cid)
                 )
@@ -321,7 +319,7 @@ class ClientsManagerDialog(QDialog):
                     tr("dashboard.clients_dialog.update", lang), card
                 )
                 update_btn.setProperty("primary", "true")
-                update_btn.setEnabled(bool(port))
+                update_btn.setEnabled(bool(port) and not self._mutating)
                 update_btn.clicked.connect(
                     lambda _c=False, cid=client_id: self._connect_or_update(cid)
                 )
@@ -335,6 +333,7 @@ class ClientsManagerDialog(QDialog):
                     tr("dashboard.clients_dialog.disconnect", lang), card
                 )
                 disc_btn.setProperty("danger", "true")
+                disc_btn.setEnabled(not self._mutating)
                 disc_btn.clicked.connect(
                     lambda _c=False, cid=client_id: self._disconnect_client(cid)
                 )
@@ -364,24 +363,36 @@ class ClientsManagerDialog(QDialog):
         self.status_label.setText(self._status_text)
 
     def _connect_or_update(self, client_id: str) -> None:
+        if self._mutating:
+            return
         port = self._selected_port()
         if not port:
             return
         user_data = self._snapshot.user_data_dir
+        self._mutating = True
+        self._render_client_rows()
 
         def _done(results: Any) -> None:
+            self._mutating = False
             typed: tuple[ClientMutationResult, ...] = tuple(results)
             if typed:
                 self._record_mutation_result(typed[0])
             self._refresh_plans()
 
         def _err(message: str) -> None:
+            self._mutating = False
             self._status_text = tr(
                 "dashboard.clients_dialog.action_error",
                 self._language,
                 error=message,
             )
             self.status_label.setText(self._status_text)
+            self._render_client_rows()
+
+        def _finished() -> None:
+            if self._mutating:
+                self._mutating = False
+                self._render_client_rows()
 
         self._start_worker(
             lambda: self._controller.apply_clients(
@@ -391,26 +402,41 @@ class ClientsManagerDialog(QDialog):
             ),
             on_success=_done,
             on_error=_err,
+            on_finished=_finished,
         )
 
     def _disconnect_client(self, client_id: str) -> None:
+        if self._mutating:
+            return
+        self._mutating = True
+        self._render_client_rows()
+
         def _done(res: Any) -> None:
+            self._mutating = False
             assert isinstance(res, ClientMutationResult)
             self._record_mutation_result(res)
             self._refresh_plans()
 
         def _err(message: str) -> None:
+            self._mutating = False
             self._status_text = tr(
                 "dashboard.clients_dialog.action_error",
                 self._language,
                 error=message,
             )
             self.status_label.setText(self._status_text)
+            self._render_client_rows()
+
+        def _finished() -> None:
+            if self._mutating:
+                self._mutating = False
+                self._render_client_rows()
 
         self._start_worker(
             lambda: self._controller.unregister_client(client_id),
             on_success=_done,
             on_error=_err,
+            on_finished=_finished,
         )
 
     def _copy_text(self, text: str) -> None:
@@ -462,6 +488,7 @@ class DashboardWindow(QMainWindow):
         *,
         language: Language = "pt-BR",
         settings_path: Path | None = None,
+        initial_snapshot: DashboardSnapshot | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -471,7 +498,11 @@ class DashboardWindow(QMainWindow):
         self._workers: set[TaskWorker] = set()
         self._closing = False
 
-        self._snapshot = self._controller.inspect_dashboard()
+        self._snapshot = (
+            initial_snapshot
+            if initial_snapshot is not None
+            else self._controller.inspect_dashboard()
+        )
         self._last_doctor_report: dict[str, object] | None = None
         self._doctor_running = False
         self._doctor_error: str | None = None
@@ -889,12 +920,18 @@ class DashboardWindow(QMainWindow):
 
     # --- Action handlers ---
 
+    def _set_doctor_buttons_enabled(self, enabled: bool) -> None:
+        self.run_doctor_button.setEnabled(enabled)
+        self.export_diagnostics_button.setEnabled(enabled)
+
     def _run_doctor(self) -> None:
+        if self._doctor_running:
+            return
         port = _preferred_midi_port(self._controller, self._snapshot)
         user_data = self._snapshot.user_data_dir
         self._doctor_running = True
         self._doctor_error = None
-        self.run_doctor_button.setEnabled(False)
+        self._set_doctor_buttons_enabled(False)
         self._render_cards()
 
         def _done(report: Any) -> None:
@@ -908,6 +945,10 @@ class DashboardWindow(QMainWindow):
             self._set_feedback("error", "dashboard.status.doctor_error", error=message)
             self._render_cards()
 
+        def _finished() -> None:
+            self._doctor_running = False
+            self._set_doctor_buttons_enabled(True)
+
         self._start_worker(
             lambda: self._controller.run_doctor(
                 user_data_dir=user_data,
@@ -915,7 +956,7 @@ class DashboardWindow(QMainWindow):
             ),
             on_success=_done,
             on_error=_err,
-            on_finished=lambda: self.run_doctor_button.setEnabled(True),
+            on_finished=_finished,
         )
 
     def _update_bridge(self) -> None:
@@ -977,14 +1018,17 @@ class DashboardWindow(QMainWindow):
         return dialog
 
     def _export_diagnostics(self) -> None:
+        if self._doctor_running:
+            return
         if self._last_doctor_report is not None:
             self._prompt_and_save_diagnostics(self._last_doctor_report)
             return
 
         port = _preferred_midi_port(self._controller, self._snapshot)
         user_data = self._snapshot.user_data_dir
-        self.export_diagnostics_button.setEnabled(False)
         self._doctor_running = True
+        self._doctor_error = None
+        self._set_doctor_buttons_enabled(False)
         self._render_cards()
 
         def _done(report: Any) -> None:
@@ -999,6 +1043,10 @@ class DashboardWindow(QMainWindow):
             self._render_cards()
             self._set_feedback("error", "dashboard.export.error", error=message)
 
+        def _finished() -> None:
+            self._doctor_running = False
+            self._set_doctor_buttons_enabled(True)
+
         self._start_worker(
             lambda: self._controller.run_doctor(
                 user_data_dir=user_data,
@@ -1006,7 +1054,7 @@ class DashboardWindow(QMainWindow):
             ),
             on_success=_done,
             on_error=_err,
-            on_finished=lambda: self.export_diagnostics_button.setEnabled(True),
+            on_finished=_finished,
         )
 
     def _prompt_and_save_diagnostics(self, report: Mapping[str, object]) -> None:

@@ -41,7 +41,7 @@ from ._ui_helpers import (
     start_tracked_worker,
     sync_language_combo,
 )
-from .controller import GuiController, sanitize_diagnostic_report
+from .controller import DashboardSnapshot, GuiController, sanitize_diagnostic_report
 from .i18n import Language, save_language_preference, tr
 from .workers import TaskWorker
 
@@ -71,6 +71,7 @@ class SetupWizardWindow(QMainWindow):
         *,
         language: Language = "pt-BR",
         settings_path: Path | None = None,
+        initial_snapshot: DashboardSnapshot | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -80,7 +81,11 @@ class SetupWizardWindow(QMainWindow):
         self._workers: set[TaskWorker] = set()
         self._closing = False
 
-        self._snapshot = self._controller.inspect_dashboard()
+        self._snapshot = (
+            initial_snapshot
+            if initial_snapshot is not None
+            else self._controller.inspect_dashboard()
+        )
         self._fl_running_pids = self._query_running_fl_pids()
         self._fl_is_running = bool(
             self._fl_running_pids or self._snapshot.fl_studio_running
@@ -133,7 +138,7 @@ class SetupWizardWindow(QMainWindow):
         return self.midi_combo.currentText().strip()
 
     def _query_running_fl_pids(self) -> tuple[int, ...]:
-        probe = getattr(self._controller, "_running_fl_pids", None)
+        probe = getattr(self._controller, "running_fl_pids", None)
         if callable(probe):
             try:
                 return tuple(int(pid) for pid in probe())
@@ -141,14 +146,16 @@ class SetupWizardWindow(QMainWindow):
                 return ()
         return ()
 
-    def _probe_fl_running_state(self) -> tuple[tuple[int, ...], bool]:
-        probe = getattr(self._controller, "_running_fl_pids", None)
+    def _probe_fl_running_state(
+        self, user_data_dir: Path | None = None
+    ) -> tuple[tuple[int, ...], bool]:
+        probe = getattr(self._controller, "running_fl_pids", None)
         if callable(probe):
             pids = self._query_running_fl_pids()
             return pids, bool(pids)
         try:
             snap = self._controller.inspect_dashboard(
-                user_data_dir=self.selected_user_data_dir()
+                user_data_dir=user_data_dir or self._snapshot.user_data_dir
             )
             return (), bool(snap.fl_studio_running)
         except Exception:
@@ -642,6 +649,7 @@ class SetupWizardWindow(QMainWindow):
             self.user_data_edit.setText(os.fspath(Path(chosen)))
 
     def _recheck_step1(self) -> None:
+        user_data_dir = self.selected_user_data_dir()
         self.recheck_button.setEnabled(False)
 
         def _done(state: Any) -> None:
@@ -654,7 +662,7 @@ class SetupWizardWindow(QMainWindow):
             self._render_step1_status()
 
         self._start_worker(
-            self._probe_fl_running_state,
+            lambda: self._probe_fl_running_state(user_data_dir),
             on_success=_done,
             on_error=_err,
             on_finished=lambda: self.recheck_button.setEnabled(True),

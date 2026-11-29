@@ -174,6 +174,9 @@ class GuiCoreTests(unittest.TestCase):
             "http://evil.example/releases/tag/v12.1.0",
             "https://github.com/other/repo/releases/tag/v12.1.0",
             f"https://github.com/{repo}/releases/../../other/repo",
+            f"https://github.com/{repo}/releases/%2e%2e/other/repo",
+            f"https://github.com/{repo}/releases/tag/%2E%2E%2Fother",
+            f"https://github.com/{repo}/releases\\..\\other",
         ):
             evil_payload = json.dumps(
                 {"tag_name": "v12.1.0", "html_url": bad_url}
@@ -378,6 +381,160 @@ class GuiCoreTests(unittest.TestCase):
             self.assertIn("<USER_HOME>", sanitized_text)
             parsed = json.loads(sanitized_text)
             self.assertTrue(parsed["paths"]["user_data_root"].startswith("<USER_HOME>"))
+
+    def test_run_doctor_syncs_and_restores_bridge_client_globals_sequentially(self) -> None:
+        from fl_studio_mcp import bridge_client
+        from fl_studio_mcp.gui.controller import GuiController
+
+        with tempfile.TemporaryDirectory(prefix="postfader-doctor-sync-") as raw:
+            root = Path(raw)
+            dir_a = root / "FL A"
+            dir_b = root / "FL B"
+            (dir_a / "Settings" / "Hardware").mkdir(parents=True)
+            (dir_b / "Settings" / "Hardware").mkdir(parents=True)
+
+            seen: list[tuple[str | None, bool, list[str], dict[str, tuple[float, bool]], str | None]] = []
+
+            def _collector(**_kwargs: object) -> dict[str, object]:
+                client = bridge_client.BridgeClient(timeout=1)
+                seen.append(
+                    (
+                        bridge_client.MIDI_PORT,
+                        bridge_client.MIDI_ENABLED,
+                        list(bridge_client.MAILBOX_CANDIDATES),
+                        dict(bridge_client._MIDI_PREFLIGHT),
+                        client.midi_port,
+                    )
+                )
+                return {"overall": "pass"}
+
+            controller = GuiController(
+                install_root=root,
+                interpreter=Path(sys.executable),
+                doctor_collector=_collector,
+                platform_name="win32",
+            )
+
+            orig_port = bridge_client.MIDI_PORT
+            orig_enabled = bridge_client.MIDI_ENABLED
+            orig_candidates = list(bridge_client.MAILBOX_CANDIDATES)
+            orig_preflight = dict(bridge_client._MIDI_PREFLIGHT)
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {"FL_BRIDGE_ENABLE_MIDI": "0"},
+                    clear=False,
+                ):
+                    os.environ.pop("FL_BRIDGE_MIDI_PORT", None)
+                    os.environ.pop("FL_STUDIO_USER_DATA_DIR", None)
+                    bridge_client.MIDI_PORT = None
+                    bridge_client.MIDI_ENABLED = False
+                    bridge_client._MIDI_PREFLIGHT["stale"] = (1.0, True)
+
+                    controller.run_doctor(user_data_dir=dir_a, midi_port="Port Alpha")
+                    self.assertIsNone(bridge_client.MIDI_PORT)
+                    self.assertFalse(bridge_client.MIDI_ENABLED)
+
+                    bridge_client._MIDI_PREFLIGHT["stale2"] = (2.0, False)
+                    controller.run_doctor(user_data_dir=dir_b, midi_port="Port Beta")
+                    self.assertIsNone(bridge_client.MIDI_PORT)
+                    self.assertFalse(bridge_client.MIDI_ENABLED)
+            finally:
+                bridge_client.MIDI_PORT = orig_port
+                bridge_client.MIDI_ENABLED = orig_enabled
+                bridge_client.MAILBOX_CANDIDATES = orig_candidates
+                bridge_client._MIDI_PREFLIGHT.clear()
+                bridge_client._MIDI_PREFLIGHT.update(orig_preflight)
+
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0][0], "Port Alpha")
+            self.assertTrue(seen[0][1])
+            self.assertIn(
+                os.fspath(dir_a / "Settings" / "Hardware" / "Universal Bridge"),
+                seen[0][2],
+            )
+            self.assertEqual(seen[0][3], {})
+            self.assertEqual(seen[0][4], "Port Alpha")
+
+            self.assertEqual(seen[1][0], "Port Beta")
+            self.assertTrue(seen[1][1])
+            self.assertIn(
+                os.fspath(dir_b / "Settings" / "Hardware" / "Universal Bridge"),
+                seen[1][2],
+            )
+            self.assertEqual(seen[1][3], {})
+            self.assertEqual(seen[1][4], "Port Beta")
+
+    def test_preferred_midi_port_uses_registered_client_over_alphabetical_choice(self) -> None:
+        from fl_studio_mcp.gui.controller import GuiController
+
+        with tempfile.TemporaryDirectory(prefix="postfader-pref-port-") as raw:
+            root = Path(raw)
+            fake_home = root / "profile"
+            appdata = fake_home / "AppData" / "Roaming"
+            localappdata = fake_home / "AppData" / "Local"
+            (appdata / "Claude").mkdir(parents=True)
+            user_data = fake_home / "Documents" / "Image-Line" / "FL Studio"
+            (user_data / "Settings" / "Hardware").mkdir(parents=True)
+
+            controller = GuiController(
+                install_root=root,
+                interpreter=Path(sys.executable),
+                midi_probe=lambda: {
+                    "in": ["Alpha Port", "Zulu Port"],
+                    "out": ["Alpha Port", "Zulu Port"],
+                },
+                running_fl_probe=lambda: (),
+                platform_name="win32",
+                appdata=appdata,
+                localappdata=localappdata,
+                home=fake_home,
+                which=lambda _name: None,
+            )
+            controller.apply_clients(
+                ["claude_desktop_standard"],
+                user_data_dir=user_data,
+                midi_port="Zulu Port",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FL_BRIDGE_MIDI_PORT", None)
+                snap = controller.inspect_dashboard(user_data_dir=user_data)
+                self.assertEqual(snap.midi_choices, ("Alpha Port", "Zulu Port"))
+                self.assertEqual(controller.preferred_midi_port(snap), "Zulu Port")
+
+    def test_inspect_dashboard_degrades_unreadable_bridge_safely(self) -> None:
+        from fl_studio_mcp import bridge_install
+        from fl_studio_mcp.gui.controller import GuiController
+
+        with tempfile.TemporaryDirectory(prefix="postfader-unreadable-bridge-") as raw:
+            root = Path(raw)
+            fake_home = root / "profile"
+            appdata = fake_home / "AppData" / "Roaming"
+            localappdata = fake_home / "AppData" / "Local"
+            user_data = fake_home / "Documents" / "Image-Line" / "FL Studio"
+            (user_data / "Settings" / "Hardware").mkdir(parents=True)
+
+            controller = GuiController(
+                install_root=root,
+                interpreter=Path(sys.executable),
+                midi_probe=lambda: {"in": ["Loop"], "out": ["Loop"]},
+                running_fl_probe=lambda: (),
+                platform_name="win32",
+                appdata=appdata,
+                localappdata=localappdata,
+                home=fake_home,
+                which=lambda _name: None,
+            )
+            expected_target = bridge_install.target_path(os.fspath(user_data))
+            with mock.patch.object(
+                controller,
+                "plan_bridge",
+                side_effect=OSError("permission denied"),
+            ):
+                snap = controller.inspect_dashboard(user_data_dir=user_data)
+            self.assertEqual(snap.bridge_status, "unreadable")
+            self.assertEqual(snap.bridge_target, expected_target)
+            self.assertFalse(snap.is_configured)
 
 
 class GuiCleanupTests(unittest.TestCase):
@@ -632,6 +789,158 @@ class GuiCleanupTests(unittest.TestCase):
             with mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(cleanup.main([]), 2)
 
+    def test_cleanup_manual_notice_file_and_user_data_dir_validation(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from fl_studio_mcp.gui import cleanup
+        from fl_studio_mcp.host_config import HostConfigurationError
+
+        with tempfile.TemporaryDirectory(prefix="postfader-cleanup-notice-") as raw:
+            root = Path(raw)
+            fake_home = root / "profile"
+            appdata = fake_home / "AppData" / "Roaming"
+            localappdata = fake_home / "AppData" / "Local"
+            (appdata / "Claude").mkdir(parents=True)
+            cfg = appdata / "Claude" / "claude_desktop_config.json"
+            original_cfg = {
+                "mcpServers": {
+                    "fl-studio": {
+                        "command": "python",
+                        "args": ["-m", "fl_studio_mcp.mcp_server"],
+                    }
+                }
+            }
+            cfg.write_text(json.dumps(original_cfg), encoding="utf-8")
+
+            # Whitespace-only user_data_dir must raise HostConfigurationError in remove_bridge()
+            with self.assertRaises(HostConfigurationError):
+                cleanup.remove_bridge(user_data_dir=Path("   "))
+
+            # Invalid --user-data-dir must fail BEFORE mutating client configs
+            for bad_dir in ("relative/fl-studio", "   "):
+                stdout_err = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "APPDATA": os.fspath(appdata),
+                            "LOCALAPPDATA": os.fspath(localappdata),
+                            "HOME": os.fspath(fake_home),
+                            "USERPROFILE": os.fspath(fake_home),
+                        },
+                    ),
+                    mock.patch("pathlib.Path.home", return_value=fake_home),
+                    mock.patch("shutil.which", return_value=None),
+                    redirect_stdout(stdout_err),
+                ):
+                    rc = cleanup.main(
+                        [
+                            "--unregister-clients",
+                            "--remove-bridge",
+                            "--user-data-dir",
+                            bad_dir,
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(cfg.read_text(encoding="utf-8")), original_cfg)
+
+            # Empty manual_clients must NOT create --manual-notice-file
+            absent_notice = root / "absent-notice.txt"
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "APPDATA": os.fspath(appdata),
+                        "LOCALAPPDATA": os.fspath(localappdata),
+                        "HOME": os.fspath(fake_home),
+                        "USERPROFILE": os.fspath(fake_home),
+                    },
+                ),
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch("shutil.which", return_value=None),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_no_cli = cleanup.main(
+                    [
+                        "--unregister-clients",
+                        "--manual-notice-file",
+                        os.fspath(absent_notice),
+                    ]
+                )
+            self.assertEqual(rc_no_cli, 0)
+            self.assertFalse(absent_notice.exists())
+
+            # Detected CLI clients must write exact removal commands to --manual-notice-file
+            notice_file = root / "manual-notice.txt"
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "APPDATA": os.fspath(appdata),
+                        "LOCALAPPDATA": os.fspath(localappdata),
+                        "HOME": os.fspath(fake_home),
+                        "USERPROFILE": os.fspath(fake_home),
+                    },
+                ),
+                mock.patch("pathlib.Path.home", return_value=fake_home),
+                mock.patch(
+                    "shutil.which",
+                    side_effect=lambda name: f"/mock/{name}" if name in {"codex", "claude"} else None,
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_cli = cleanup.main(
+                    [
+                        "--unregister-clients",
+                        "--manual-notice-file",
+                        os.fspath(notice_file),
+                    ]
+                )
+            self.assertEqual(rc_cli, 0)
+            self.assertTrue(notice_file.is_file())
+            notice_text = notice_file.read_text(encoding="utf-8")
+            self.assertIn("Codex", notice_text)
+            self.assertIn("codex mcp remove fl-studio", notice_text)
+            self.assertIn("Claude Code", notice_text)
+            self.assertIn("claude mcp remove --scope user fl-studio", notice_text)
+
+            # Symlinked --manual-notice-file must be refused
+            symlink_target = root / "outside-target.txt"
+            symlink_target.write_text("keep-me\n", encoding="utf-8")
+            symlink_notice = root / "symlink-notice.txt"
+            try:
+                symlink_notice.symlink_to(symlink_target)
+                symlink_created = True
+            except (OSError, NotImplementedError):
+                symlink_created = False
+
+            if symlink_created:
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "APPDATA": os.fspath(appdata),
+                            "LOCALAPPDATA": os.fspath(localappdata),
+                            "HOME": os.fspath(fake_home),
+                            "USERPROFILE": os.fspath(fake_home),
+                        },
+                    ),
+                    mock.patch("pathlib.Path.home", return_value=fake_home),
+                    mock.patch("shutil.which", return_value="/mock/codex"),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    rc_sym = cleanup.main(
+                        [
+                            "--unregister-clients",
+                            "--manual-notice-file",
+                            os.fspath(symlink_notice),
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc_sym, 1)
+                self.assertEqual(symlink_target.read_text(encoding="utf-8"), "keep-me\n")
+
 
 class GuiPackagingAndEntryTests(unittest.TestCase):
     def test_gui_app_main_reports_missing_pyside6_cleanly(self) -> None:
@@ -685,15 +994,18 @@ class GuiPackagingAndEntryTests(unittest.TestCase):
         ):
             self.assertIn(hex_color, theme.DARK_STYLESHEET)
 
-        with mock.patch.dict(
-            sys.modules,
-            {"PySide6": None, "PySide6.QtCore": None},
-        ):
-            workers_mod = importlib.import_module("fl_studio_mcp.gui.workers")
+        workers_mod = importlib.import_module("fl_studio_mcp.gui.workers")
+        try:
+            with mock.patch.dict(
+                sys.modules,
+                {"PySide6": None, "PySide6.QtCore": None},
+            ):
+                importlib.reload(workers_mod)
+                with self.assertRaises(RuntimeError) as ctx:
+                    workers_mod.TaskWorker(lambda: 42)
+                self.assertIn("postfader-fl-studio-mcp[gui]", str(ctx.exception))
+        finally:
             importlib.reload(workers_mod)
-            with self.assertRaises(RuntimeError) as ctx:
-                workers_mod.TaskWorker(lambda: 42)
-            self.assertIn("postfader-fl-studio-mcp[gui]", str(ctx.exception))
 
     def test_gui_app_main_dispatches_wizard_and_dashboard_with_mock_qt(self) -> None:
         import types

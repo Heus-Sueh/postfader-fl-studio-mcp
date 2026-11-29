@@ -67,6 +67,8 @@ ptbr.CleanupClientsPrompt=Deseja remover as entradas do servidor MCP do PostFade
 en.CleanupClientsPrompt=Remove PostFader MCP server entries from your JSON-managed AI client configurations (Claude Desktop and Cursor)?%n%nA timestamped backup will be saved before modifying any file.
 ptbr.CleanupBridgePrompt=Deseja também remover o script Universal Bridge (device_UniversalBridge.py) da pasta do FL Studio?%n%nUm backup com carimbo de data/hora será salvo na mesma pasta antes da remoção.
 en.CleanupBridgePrompt=Also remove the Universal Bridge script (device_UniversalBridge.py) from your FL Studio Hardware folder?%n%nA timestamped backup will be saved in the same folder before removal.
+ptbr.CleanupManualClientsHeader=Clientes de IA gerenciados por CLI detectados. Execute os comandos abaixo manualmente para remover o PostFader:%n%n
+en.CleanupManualClientsHeader=CLI-managed AI clients were detected. Run the commands below manually to remove PostFader:%n%n
 ptbr.AppShortcutComment=Central de Configuração e Manutenção do PostFader para FL Studio
 en.AppShortcutComment=PostFader Setup Wizard and Maintenance Center for FL Studio
 
@@ -146,6 +148,8 @@ procedure RunInteractiveCleanup();
 var
   PythonExe: string;
   Args: string;
+  NoticeFile: string;
+  NoticeText: AnsiString;
   DoClients: Boolean;
   DoBridge: Boolean;
   ResultCode: Integer;
@@ -162,9 +166,13 @@ begin
   if (not DoClients) and (not DoBridge) then
     Exit;
 
+  NoticeFile := ExpandConstant('{tmp}\postfader-cleanup-manual.txt');
+  if FileExists(NoticeFile) then
+    DeleteFile(NoticeFile);
+
   Args := '-I -B -m fl_studio_mcp.gui.cleanup';
   if DoClients then
-    Args := Args + ' --unregister-clients';
+    Args := Args + ' --unregister-clients --manual-notice-file "' + NoticeFile + '"';
   if DoBridge then
     Args := Args + ' --remove-bridge';
 
@@ -172,6 +180,13 @@ begin
     Log('Failed to run fl_studio_mcp.gui.cleanup during uninstall.')
   else if ResultCode <> 0 then
     Log(Format('fl_studio_mcp.gui.cleanup exited with code %d.', [ResultCode]));
+
+  if DoClients and FileExists(NoticeFile) then
+  begin
+    if LoadStringFromFile(NoticeFile, NoticeText) and (Trim(String(NoticeText)) <> '') then
+      MsgBox(CustomMessage('CleanupManualClientsHeader') + String(NoticeText), mbInformation, MB_OK);
+    DeleteFile(NoticeFile);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

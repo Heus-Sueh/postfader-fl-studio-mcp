@@ -115,7 +115,10 @@ def _resolve_windows_roots(
 
 
 def _is_real_dir(path: Path) -> bool:
-    return not path.is_symlink() and path.is_dir()
+    try:
+        return not path.is_symlink() and path.is_dir()
+    except OSError:
+        return False
 
 
 def _discover_claude_msix_dirs(localappdata: Path) -> list[Path]:
@@ -259,7 +262,7 @@ def discover_windows_clients(
 def _validate_facts(facts: ClientConfigurationFacts) -> None:
     if not facts.server_name or not facts.server_name.strip():
         raise ValueError("server_name must not be empty")
-    if _WRITE_OPT_IN_ENV in facts.environment:
+    if any(key.upper() == _WRITE_OPT_IN_ENV for key in facts.environment):
         raise ValueError(
             "FL_BRIDGE_ENABLE_WRITES must never be present in MCP client configuration"
         )
@@ -284,7 +287,9 @@ def _is_postfader_entry(entry: object) -> bool:
         return True
     if not isinstance(env, Mapping):
         return False
-    return _WRITE_OPT_IN_ENV not in env
+    return not any(
+        isinstance(key, str) and key.upper() == _WRITE_OPT_IN_ENV for key in env
+    )
 
 
 def _load_json_object(
@@ -511,7 +516,11 @@ def _claude_code_matches_text(
         if not stripped:
             continue
         if in_env:
-            if raw_line.startswith((" ", "\t")) and "=" in stripped:
+            if (
+                raw_line.startswith((" ", "\t"))
+                and "=" in stripped
+                and ":" not in stripped.split("=", 1)[0]
+            ):
                 key, value = stripped.split("=", 1)
                 env_values[key.strip()] = value.strip()
                 continue

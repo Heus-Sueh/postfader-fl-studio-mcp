@@ -63,6 +63,7 @@ def _minimal_ico_bytes(sizes: tuple[int, ...] = (16, 32, 48, 256)) -> bytes:
 def _make_clean_staging_tree(staging_dir: Path, builder) -> None:
     (staging_dir / "runtime").mkdir(parents=True, exist_ok=True)
     (staging_dir / "runtime" / "python.exe").write_bytes(b"MZ")
+    (staging_dir / "runtime" / "pythonw.exe").write_bytes(b"MZ")
     (staging_dir / "assets").mkdir(parents=True, exist_ok=True)
     (staging_dir / "assets" / "postfader.ico").write_bytes(_minimal_ico_bytes())
     builder.write_install_manifest(
@@ -164,6 +165,28 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
             )
             self.assertTrue(failures_with_leak)
 
+            # Backslash-escaped forbidden substring without matching _HOST_LEAK_PATTERNS
+            leaked_escaped = dict(manifest)
+            leaked_escaped["build_root"] = r"X:\custom_secret_root\work"
+            manifest_path.write_text(json.dumps(leaked_escaped), encoding="utf-8")
+            failures_escaped = builder.inspect_staging_hygiene(
+                staging,
+                forbidden_substrings=(r"X:\custom_secret_root",),
+            )
+            self.assertTrue(
+                any("custom_secret_root" in item for item in failures_escaped),
+                msg=failures_escaped,
+            )
+
+            # Missing runtime/pythonw.exe must fail hygiene
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            (staging / "runtime" / "pythonw.exe").unlink()
+            failures_no_pythonw = builder.inspect_staging_hygiene(staging)
+            self.assertTrue(
+                any("runtime/pythonw.exe" in item for item in failures_no_pythonw),
+                msg=failures_no_pythonw,
+            )
+
     def test_third_party_notices_copies_license_notice_and_avoids_host_paths(self) -> None:
         builder = load_builder()
         with tempfile.TemporaryDirectory(prefix="postfader-notices-") as raw:
@@ -250,6 +273,8 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
             self.assertEqual(result, ico_path)
             self.assertTrue(ico_path.is_file())
             self.assertEqual(mocked.call_count, 1)
+            invoked_cmd = mocked.call_args.args[0]
+            self.assertEqual(invoked_cmd[1:3], ["-I", "-B"])
             raw_ico = ico_path.read_bytes()
             reserved, ico_type, count = struct.unpack("<HHH", raw_ico[:6])
             self.assertEqual((reserved, ico_type, count), (0, 1, 4))
@@ -354,6 +379,15 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
             self.assertIn(f"InstallerSha256: {digest_lower.upper()}", installer_text)
             self.assertIn("Scope: user", installer_text)
 
+            with self.assertRaises(ValueError):
+                builder.render_winget_manifests(
+                    version="12.0.3\nInjectedKey: bad",
+                    release_repository=repo,
+                    installer_url=url,
+                    installer_sha256=digest_lower,
+                    output_dir=out_dir,
+                )
+
     def test_postfader_icon_svg_is_valid_utf8_text_passing_public_tree(self) -> None:
         svg_path = ROOT / "docs" / "assets" / "postfader-icon.svg"
         self.assertTrue(svg_path.is_file(), msg=f"missing SVG icon: {svg_path}")
@@ -452,6 +486,7 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
             "FlRunningWarning",
             "CleanupClientsPrompt",
             "CleanupBridgePrompt",
+            "CleanupManualClientsHeader",
         ):
             self.assertIn(f"ptbr.{msg_key}", custom_messages)
             self.assertIn(f"en.{msg_key}", custom_messages)
@@ -480,6 +515,8 @@ class WindowsRuntimeBuilderTests(unittest.TestCase):
         self.assertIn(r"runtime\python.exe", code_text)
         self.assertIn("-I -B -m fl_studio_mcp.gui.cleanup", code_text)
         self.assertIn("--unregister-clients", code_text)
+        self.assertIn("--manual-notice-file", code_text)
+        self.assertIn("LoadStringFromFile", code_text)
         self.assertIn("--remove-bridge", code_text)
 
     def test_windows_installer_workflow_is_isolated_from_release_yml(self) -> None:

@@ -218,17 +218,19 @@ def _parse_semver(
 def _is_trusted_release_url(url: object, release_repository: str) -> bool:
     if not isinstance(url, str) or not url:
         return False
-    if any(ch.isspace() for ch in url):
+    if any(ch.isspace() for ch in url) or "\\" in url:
         return False
     expected_prefix = f"https://github.com/{release_repository}/releases/"
     if not url.startswith(expected_prefix):
         return False
     parsed = urllib.parse.urlsplit(url)
+    unquoted_path = urllib.parse.unquote(parsed.path)
     return (
         parsed.scheme == "https"
         and parsed.netloc == "github.com"
         and parsed.path.startswith(f"/{release_repository}/releases/")
-        and ".." not in parsed.path.split("/")
+        and "\\" not in unquoted_path
+        and ".." not in unquoted_path.replace("\\", "/").split("/")
     )
 
 
@@ -391,6 +393,18 @@ def sanitize_diagnostic_report(
     return json.dumps(sanitized, indent=2, sort_keys=True) + "\n"
 
 
+def _sync_bridge_client_globals() -> None:
+    bridge_mod = sys.modules.get("fl_studio_mcp.bridge_client")
+    if bridge_mod is None:
+        return
+    bridge_mod.MIDI_PORT = bridge_mod.midi_port_query()
+    bridge_mod.MIDI_ENABLED = (
+        os.environ.get("FL_BRIDGE_ENABLE_MIDI", "").strip() == "1"
+    )
+    bridge_mod.MAILBOX_CANDIDATES = bridge_mod._mailbox_candidates()
+    bridge_mod._MIDI_PREFLIGHT.clear()
+
+
 @contextmanager
 def _doctor_environment(user_data_dir: Path, midi_port: str):
     updates = {
@@ -401,6 +415,7 @@ def _doctor_environment(user_data_dir: Path, midi_port: str):
     }
     previous = {key: os.environ.get(key) for key in updates}
     os.environ.update(updates)
+    _sync_bridge_client_globals()
     try:
         yield
     finally:
@@ -409,6 +424,7 @@ def _doctor_environment(user_data_dir: Path, midi_port: str):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        _sync_bridge_client_globals()
 
 
 class GuiController:
@@ -464,12 +480,17 @@ class GuiController:
             which=shutil.which if self.which is None else self.which,
         )
 
-    def _running_fl_pids(self) -> tuple[int, ...]:
+    def running_fl_pids(self) -> tuple[int, ...]:
+        """Return currently running FL Studio process IDs when detectable."""
+
         if self.running_fl_probe is not None:
-            return tuple(self.running_fl_probe())
+            return tuple(int(pid) for pid in self.running_fl_probe())
         if platform_family(self.platform_name) == "windows":
             return setup_wizard._windows_running_fl_studio_process_ids()
         return ()
+
+    def _running_fl_pids(self) -> tuple[int, ...]:
+        return self.running_fl_pids()
 
     def _infer_registered_midi_port(
         self,
@@ -544,6 +565,22 @@ class GuiController:
             platform_name=self.platform_name,
         )
 
+    def preferred_midi_port(self, snapshot: DashboardSnapshot) -> str:
+        """Select the preferred MIDI port from env, registered clients, or choices."""
+
+        env_port = midi_port_query(platform_name=self.platform_name)
+        if env_port and (not snapshot.midi_choices or env_port in snapshot.midi_choices):
+            return env_port
+        targets = tuple(plan.target for plan in snapshot.clients)
+        registered_port = self._infer_registered_midi_port(targets)
+        if registered_port and (
+            not snapshot.midi_choices or registered_port in snapshot.midi_choices
+        ):
+            return registered_port
+        if snapshot.midi_choices:
+            return snapshot.midi_choices[0]
+        return env_port or ""
+
     def inspect_dashboard(
         self,
         *,
@@ -561,11 +598,14 @@ class GuiController:
             ).path
         )
         bridge_target = bridge_install.target_path(os.fspath(resolved_user_data))
-        bridge_plan = self.plan_bridge(resolved_user_data)
-        bridge_status = str(bridge_plan["status"])
+        try:
+            bridge_plan = self.plan_bridge(resolved_user_data)
+            bridge_status = str(bridge_plan["status"])
+        except (SetupError, bridge_install.BridgeInstallError, OSError):
+            bridge_status = "unreadable"
 
         try:
-            fl_running = bool(self._running_fl_pids())
+            fl_running = bool(self.running_fl_pids())
         except SetupError:
             fl_running = False
 
@@ -617,7 +657,7 @@ class GuiController:
     def deploy_bridge(self, user_data_dir: Path) -> dict[str, object]:
         """Deploy the packaged bridge, refusing if FL Studio is currently running."""
 
-        running_pids = self._running_fl_pids()
+        running_pids = self.running_fl_pids()
         if running_pids:
             raise SetupError(
                 "FL Studio is running (PID(s): %s). Close FL Studio before "

@@ -646,6 +646,87 @@ class ClientRegistryTests(unittest.TestCase):
             self.assertEqual(missing_unreg.status, "current")
             self.assertFalse(missing_unreg.changed)
 
+    def test_discover_windows_clients_cursor_clis_multi_msix_and_case_guards(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="postfader-discover-ext-") as raw:
+            base = Path(raw)
+            appdata = base / "AppData" / "Roaming"
+            localappdata = base / "AppData" / "Local"
+            home = base / "Profile"
+            home.mkdir(parents=True)
+
+            # Cursor detected via AppData\Roaming\Cursor even without ~/.cursor
+            (appdata / "Cursor").mkdir(parents=True)
+
+            # Two distinct Claude_* MSIX packages -> disambiguated client_id & display_name
+            for pkg_name in ("Claude_pkgA", "Claude_pkgB"):
+                (
+                    localappdata / "Packages" / pkg_name / "LocalCache" / "Roaming" / "Claude"
+                ).mkdir(parents=True)
+
+            targets = client_registry.discover_windows_clients(
+                appdata=appdata,
+                localappdata=localappdata,
+                home=home,
+                which=lambda name: f"C:\\Tools\\{name}.exe" if name in {"codex", "claude"} else None,
+            )
+
+        by_id = {target.client_id: target for target in targets}
+        self.assertIn("cursor", by_id)
+        self.assertTrue(by_id["cursor"].detected)
+        self.assertEqual(by_id["cursor"].config_path, home / ".cursor" / "mcp.json")
+
+        self.assertIn("codex", by_id)
+        self.assertTrue(by_id["codex"].detected)
+        self.assertEqual(by_id["codex"].cli_path, "C:\\Tools\\codex.exe")
+
+        self.assertIn("claude_code", by_id)
+        self.assertTrue(by_id["claude_code"].detected)
+        self.assertEqual(by_id["claude_code"].cli_path, "C:\\Tools\\claude.exe")
+
+        self.assertIn("claude_desktop_msix:Claude_pkgA", by_id)
+        self.assertIn("claude_desktop_msix:Claude_pkgB", by_id)
+        self.assertIn("Claude_pkgA", by_id["claude_desktop_msix:Claude_pkgA"].display_name)
+        self.assertIn("Claude_pkgB", by_id["claude_desktop_msix:Claude_pkgB"].display_name)
+
+        # Case-insensitive FL_BRIDGE_ENABLE_WRITES guard in _validate_facts and _is_postfader_entry
+        facts = _facts(base / "repo")
+        lower_write_facts = client_config.ClientConfigurationFacts(
+            server_name=facts.server_name,
+            repository_root=facts.repository_root,
+            interpreter=facts.interpreter,
+            environment={**facts.environment, "fl_bridge_enable_writes": "1"},
+            transport=facts.transport,
+        )
+        with self.assertRaises(ValueError):
+            client_registry._validate_facts(lower_write_facts)
+        self.assertFalse(
+            client_registry._is_postfader_entry(
+                {
+                    "args": ["-m", "fl_studio_mcp.mcp_server"],
+                    "env": {"fl_bridge_enable_writes": "1"},
+                }
+            )
+        )
+
+        # _claude_code_matches_text stops env parsing on subsequent indented `Field: val=1` lines
+        text_with_trailing_field = (
+            "fl-studio:\n"
+            "  Scope: User config\n"
+            "  Type: stdio\n"
+            f"  Command: {os.fspath(facts.interpreter)}\n"
+            "  Args: -m fl_studio_mcp.mcp_server\n"
+            "  Environment:\n"
+            f"    FL_STUDIO_USER_DATA_DIR={facts.environment['FL_STUDIO_USER_DATA_DIR']}\n"
+            "  Status: connected=true\n"
+        )
+        self.assertTrue(
+            client_registry._claude_code_matches_text(text_with_trailing_field, facts)
+        )
+
+        # _is_real_dir catches OSError and returns False
+        with mock.patch.object(Path, "is_symlink", side_effect=OSError("access denied")):
+            self.assertFalse(client_registry._is_real_dir(base))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
