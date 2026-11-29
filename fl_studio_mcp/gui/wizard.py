@@ -7,27 +7,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices
-from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QFileDialog,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QPlainTextEdit,
-    QProgressBar,
-    QPushButton,
-    QScrollArea,
-    QStackedWidget,
-    QVBoxLayout,
-    QWidget,
-)
-
 from ..client_config import render_claude_json
 from ..client_registry import ClientMutationResult, ClientRegistrationPlan
 from ..host_config import HostConfigurationError
@@ -44,6 +23,49 @@ from ._ui_helpers import (
 from .controller import DashboardSnapshot, GuiController, sanitize_diagnostic_report
 from .i18n import Language, save_language_preference, tr
 from .workers import TaskWorker
+
+
+try:
+    from PySide6.QtCore import QUrl, Signal
+    from PySide6.QtGui import QCloseEvent, QDesktopServices
+    from PySide6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QComboBox,
+        QFileDialog,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QPlainTextEdit,
+        QProgressBar,
+        QPushButton,
+        QScrollArea,
+        QStackedWidget,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    _HAS_PYSIDE6 = True
+except ImportError:  # pragma: no cover - optional GUI extra
+    _HAS_PYSIDE6 = False
+
+    def Signal(*_args: Any, **_kwargs: Any) -> Any:  # type: ignore[misc]
+        return None
+
+    class QMainWindow:  # type: ignore[no-redef]
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError(
+                "PySide6 is required to open SetupWizardWindow; install with "
+                "`pip install 'postfader-fl-studio-mcp[gui]'`."
+            )
+
+    QApplication = QCheckBox = QCloseEvent = QComboBox = Any  # type: ignore[assignment]
+    QDesktopServices = QFileDialog = QFrame = QHBoxLayout = Any  # type: ignore[assignment]
+    QLabel = QLineEdit = QPlainTextEdit = QProgressBar = Any  # type: ignore[assignment]
+    QPushButton = QScrollArea = QStackedWidget = QUrl = Any  # type: ignore[assignment]
+    QVBoxLayout = QWidget = Any  # type: ignore[assignment]
 
 
 _LOOPMIDI_URL = "https://www.tobias-erichsen.de/software/loopmidi.html"

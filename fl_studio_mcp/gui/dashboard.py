@@ -8,25 +8,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QDesktopServices
-from PySide6.QtWidgets import (
-    QApplication,
-    QComboBox,
-    QDialog,
-    QFileDialog,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QPushButton,
-    QScrollArea,
-    QVBoxLayout,
-    QWidget,
-)
-
 from ..client_config import configuration_facts, render_codex_add_command
 from ..client_registry import ClientMutationResult, ClientRegistrationPlan
 from ._ui_helpers import (
@@ -46,6 +27,53 @@ from .controller import (
 )
 from .i18n import Language, save_language_preference, tr
 from .workers import TaskWorker
+
+
+try:
+    from PySide6.QtCore import QUrl, Signal
+    from PySide6.QtGui import QCloseEvent, QDesktopServices
+    from PySide6.QtWidgets import (
+        QApplication,
+        QComboBox,
+        QDialog,
+        QFileDialog,
+        QFrame,
+        QGridLayout,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QPushButton,
+        QScrollArea,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    _HAS_PYSIDE6 = True
+except ImportError:  # pragma: no cover - optional GUI extra
+    _HAS_PYSIDE6 = False
+
+    def Signal(*_args: Any, **_kwargs: Any) -> Any:  # type: ignore[misc]
+        return None
+
+    class QDialog:  # type: ignore[no-redef]
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError(
+                "PySide6 is required to open ClientsManagerDialog; install with "
+                "`pip install 'postfader-fl-studio-mcp[gui]'`."
+            )
+
+    class QMainWindow:  # type: ignore[no-redef]
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError(
+                "PySide6 is required to open DashboardWindow; install with "
+                "`pip install 'postfader-fl-studio-mcp[gui]'`."
+            )
+
+    QApplication = QCloseEvent = QComboBox = QDesktopServices = Any  # type: ignore[assignment]
+    QFileDialog = QFrame = QGridLayout = QHBoxLayout = Any  # type: ignore[assignment]
+    QLabel = QLineEdit = QPushButton = QScrollArea = Any  # type: ignore[assignment]
+    QUrl = QVBoxLayout = QWidget = Any  # type: ignore[assignment]
 
 
 def _preferred_midi_port(controller: GuiController, snapshot: DashboardSnapshot) -> str:

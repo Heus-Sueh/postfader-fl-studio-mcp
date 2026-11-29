@@ -15,25 +15,47 @@ from unittest import mock
 
 class GuiCoreTests(unittest.TestCase):
     def test_gui_core_imports_without_pyside6(self) -> None:
+        import pkgutil
+
         blocked = {
             name: value
             for name, value in sys.modules.items()
             if name == "PySide6" or name.startswith("PySide6.")
         }
-        with mock.patch.dict(sys.modules, {"PySide6": None, "PySide6.QtWidgets": None}):
-            gui_pkg = importlib.import_module("fl_studio_mcp.gui")
-            i18n_mod = importlib.import_module("fl_studio_mcp.gui.i18n")
-            controller_mod = importlib.import_module("fl_studio_mcp.gui.controller")
-            cleanup_mod = importlib.import_module("fl_studio_mcp.gui.cleanup")
-            importlib.reload(gui_pkg)
-            importlib.reload(i18n_mod)
-            importlib.reload(controller_mod)
-            importlib.reload(cleanup_mod)
-            self.assertTrue(hasattr(i18n_mod, "tr"))
-            self.assertTrue(hasattr(controller_mod, "GuiController"))
-            self.assertTrue(hasattr(cleanup_mod, "cleanup_clients"))
-        for key, value in blocked.items():
-            sys.modules[key] = value
+        reloaded: list[object] = []
+        try:
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "PySide6": None,
+                    "PySide6.QtCore": None,
+                    "PySide6.QtGui": None,
+                    "PySide6.QtWidgets": None,
+                },
+            ):
+                gui_pkg = importlib.import_module("fl_studio_mcp.gui")
+                importlib.reload(gui_pkg)
+                for info in pkgutil.walk_packages(
+                    gui_pkg.__path__, "fl_studio_mcp.gui."
+                ):
+                    if info.name.endswith(".__main__"):
+                        continue
+                    mod = importlib.import_module(info.name)
+                    importlib.reload(mod)
+                    reloaded.append(mod)
+                i18n_mod = importlib.import_module("fl_studio_mcp.gui.i18n")
+                controller_mod = importlib.import_module("fl_studio_mcp.gui.controller")
+                cleanup_mod = importlib.import_module("fl_studio_mcp.gui.cleanup")
+                self.assertTrue(hasattr(i18n_mod, "tr"))
+                self.assertTrue(hasattr(controller_mod, "GuiController"))
+                self.assertTrue(hasattr(cleanup_mod, "cleanup_clients"))
+        finally:
+            for key, value in blocked.items():
+                sys.modules[key] = value
+            for mod in reloaded:
+                name = getattr(mod, "__name__", "")
+                if name in sys.modules:
+                    importlib.reload(sys.modules[name])
 
     def test_i18n_locale_detection_persistence_and_completeness(self) -> None:
         from fl_studio_mcp.gui import i18n
@@ -427,17 +449,18 @@ class GuiCoreTests(unittest.TestCase):
                 ):
                     os.environ.pop("FL_BRIDGE_MIDI_PORT", None)
                     os.environ.pop("FL_STUDIO_USER_DATA_DIR", None)
-                    bridge_client.MIDI_PORT = None
+                    expected_restored_port = bridge_client.midi_port_query()
+                    bridge_client.MIDI_PORT = expected_restored_port
                     bridge_client.MIDI_ENABLED = False
                     bridge_client._MIDI_PREFLIGHT["stale"] = (1.0, True)
 
                     controller.run_doctor(user_data_dir=dir_a, midi_port="Port Alpha")
-                    self.assertIsNone(bridge_client.MIDI_PORT)
+                    self.assertEqual(bridge_client.MIDI_PORT, expected_restored_port)
                     self.assertFalse(bridge_client.MIDI_ENABLED)
 
                     bridge_client._MIDI_PREFLIGHT["stale2"] = (2.0, False)
                     controller.run_doctor(user_data_dir=dir_b, midi_port="Port Beta")
-                    self.assertIsNone(bridge_client.MIDI_PORT)
+                    self.assertEqual(bridge_client.MIDI_PORT, expected_restored_port)
                     self.assertFalse(bridge_client.MIDI_ENABLED)
             finally:
                 bridge_client.MIDI_PORT = orig_port

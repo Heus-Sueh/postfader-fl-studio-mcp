@@ -395,7 +395,7 @@ def sanitize_diagnostic_report(
 
 
 def _sync_bridge_client_globals() -> None:
-    bridge_mod = sys.modules.get("fl_studio_mcp.bridge_client")
+    bridge_mod: Any = sys.modules.get("fl_studio_mcp.bridge_client")
     if bridge_mod is None:
         return
     bridge_mod.MIDI_PORT = bridge_mod.midi_port_query()
@@ -415,9 +415,9 @@ def _doctor_environment(user_data_dir: Path, midi_port: str):
         FL_STUDIO_USER_DATA_ENV: os.fspath(user_data_dir),
     }
     previous = {key: os.environ.get(key) for key in updates}
-    os.environ.update(updates)
-    _sync_bridge_client_globals()
     try:
+        os.environ.update(updates)
+        _sync_bridge_client_globals()
         yield
     finally:
         for key, value in previous.items():
@@ -572,8 +572,11 @@ class GuiController:
         targets: Sequence[client_registry.ClientTarget],
     ) -> ClientConfigurationFacts:
         resolved_port = midi_port.strip() if midi_port and midi_port.strip() else None
-        if resolved_port is None:
-            resolved_port = midi_port_query(platform_name=self.platform_name)
+        env_port = midi_port_query(platform_name=self.platform_name)
+        if resolved_port is None and env_port and (
+            not midi_choices or env_port in midi_choices
+        ):
+            resolved_port = env_port
         if resolved_port is None:
             registered_port = self._infer_registered_midi_port(targets)
             if registered_port is not None and (
@@ -582,6 +585,8 @@ class GuiController:
                 resolved_port = registered_port
             elif midi_choices:
                 resolved_port = midi_choices[0]
+            elif env_port:
+                resolved_port = env_port
         if resolved_port is not None:
             return self.build_facts(user_data_dir=user_data_dir, midi_port=resolved_port)
         return client_config.configuration_facts(

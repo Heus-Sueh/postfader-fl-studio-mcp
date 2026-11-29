@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import Any
-
-from PySide6.QtWidgets import QComboBox, QWidget
+from typing import TYPE_CHECKING, Any
 
 from .i18n import Language, tr, translate_diagnostic_code
 from .workers import TaskWorker
+
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QComboBox, QWidget
 
 
 CLIENT_STATE_PILL: dict[str, str] = {
